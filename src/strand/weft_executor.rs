@@ -187,10 +187,26 @@ impl MappedWeftExecutor {
             .environment
             .insert("NEEDLE_WEFT_TURN_ID".into(), turn_id.clone());
 
+        // EC-16's worker half (§8.1, §Dependency Integration Contracts —
+        // NEEDLE item 4): the brief's scope repo/docs paths are stat'ed
+        // here, on the worker host — the only place they can be checked,
+        // since LOOM renders the scope block from config alone. A path
+        // absent here is named in the worker's own framing appended after
+        // the verbatim prompt; it never fails the turn.
+        let missing = missing_scope_paths(&brief.scope, |path| Path::new(path).exists());
+        if !missing.is_empty() {
+            tracing::info!(
+                turn_id = %turn_id,
+                count = missing.len(),
+                "scope paths missing on this host; the framing notes them and the turn proceeds (EC-16)"
+            );
+        }
+        let content = prompt_with_scope_framing(&brief.prompt_markdown, &missing, &host_hostname());
+
         let prompt = BuiltPrompt {
-            content: brief.prompt_markdown.clone(),
             hash: format!("weft-{turn_id}"),
-            token_estimate: (brief.prompt_markdown.len() / 4) as u64,
+            token_estimate: (content.len() / 4) as u64,
+            content,
             template_name: "weft".into(),
             template_version: "1".into(),
         };
@@ -308,6 +324,95 @@ fn configure_adapter(
         ));
     }
     Ok(())
+}
+
+/// Every stat'able path in the brief's scope — repos first, then docs, in
+/// each list's order, duplicates collapsed (LOOM EC-16). The walk reads
+/// the raw scope JSON leniently: clusters, namespaces, and urls carry no
+/// local path and are ignored; an entry without a string `path` is
+/// skipped rather than stat'ed as an empty string; a non-array member is
+/// treated as absent. Nothing here can fail the turn — that is EC-16's
+/// point — so the walk is infallible by construction.
+fn scope_paths(scope: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    for member in ["repos", "docs"] {
+        let Some(entries) = scope.get(member).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(path) = entry.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if !paths.iter().any(|seen| seen == path) {
+                paths.push(path.to_owned());
+            }
+        }
+    }
+    paths
+}
+
+/// EC-16's stat: which of [`scope_paths`] are absent on this host. The
+/// existence probe is a parameter so the decision is pinned without
+/// touching the filesystem; the serving path passes
+/// [`std::path::Path::exists`]. Nothing here can fail the turn — that is
+/// EC-16's point — so the answer is a list, not a result.
+fn missing_scope_paths(scope: &Value, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    scope_paths(scope)
+        .into_iter()
+        .filter(|path| !exists(path))
+        .collect()
+}
+
+/// The worker's own framing (§Dependency Integration Contracts — NEEDLE,
+/// item 4) for the paths [`missing_scope_paths`] found: one line per path
+/// carrying the EC-16 marker, under a heading that says what the marker
+/// means for the run — a note to work around, never a failure. Empty when
+/// nothing is missing, so the common brief rides verbatim. The text
+/// matches LOOM's reference worker byte for byte: the two implementations
+/// are the same contract.
+fn scope_framing(missing: &[String], hostname: &str) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let mut framing = String::from(
+        "## Worker host scope check\n\
+         The worker stat'ed the brief's scope paths on this host before \
+         running the adapter. A missing path is noted here, never failed — \
+         the turn proceeds with what exists:\n",
+    );
+    for path in missing {
+        framing.push_str(&format!("- `{path}` (missing on {hostname})\n"));
+    }
+    framing
+}
+
+/// The prompt the adapter runs: the brief's `prompt_markdown` verbatim
+/// when nothing is missing; verbatim plus the framing after one blank
+/// line when paths are missing. The framing is EC-16's only effect — the
+/// turn proceeds either way.
+fn prompt_with_scope_framing(prompt_markdown: &str, missing: &[String], hostname: &str) -> String {
+    let framing = scope_framing(missing, hostname);
+    let mut prompt = prompt_markdown.to_owned();
+    if !framing.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&framing);
+    }
+    prompt
+}
+
+/// The worker host's hostname — the EC-16 marker's `<host>`. The
+/// configured worker name is deliberately not used: it names the worker
+/// to LOOM and must not masquerade as the host in the framing.
+fn host_hostname() -> String {
+    let name = gethostname::gethostname()
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        "unknown-host".to_owned()
+    } else {
+        name
+    }
 }
 
 fn replace_template_placeholder(template: &str, placeholder: &str, value: &str) -> String {
@@ -681,5 +786,128 @@ mod tests {
                 detail,
             } if detail == "provider stalled"
         ));
+    }
+
+    /// A scope block with one missing repo and one missing doc, over an
+    /// injected existence probe: both stat, repos before docs, a path
+    /// listed twice collapses to one line, and an entry without a path is
+    /// skipped rather than stat'ed as an empty string.
+    #[test]
+    fn missing_scope_paths_probes_repos_and_docs() {
+        let scope = json!({
+            "repos": [
+                {"path": "/repos/here"},
+                {"path": "/repos/gone"},
+                {"path": "/repos/gone"},
+                {"context": "no path stat's nothing"}
+            ],
+            "docs": [{"path": "/docs/gone"}]
+        });
+        let missing = missing_scope_paths(&scope, |path| path == "/repos/here");
+        assert_eq!(
+            missing,
+            vec!["/repos/gone".to_owned(), "/docs/gone".to_owned()],
+            "repos then docs, duplicates collapsed, pathless entries skipped"
+        );
+    }
+
+    /// Clusters and namespaces carry no local path; a scope member that is
+    /// not an array, an array holding a null entry, and a non-string path
+    /// are all tolerated — the walk can never fail the turn.
+    #[test]
+    fn the_scope_walk_ignores_pathless_members_and_malformed_entries() {
+        let scope = json!({
+            "clusters": [{"name": "iad-ci", "endpoint": "http://traefik-iad-ci:8001"}],
+            "namespaces": [],
+            "docs": "not-an-array",
+            "repos": [{"path": 7}, null, {"path": "/repos/real"}]
+        });
+        assert_eq!(
+            missing_scope_paths(&scope, |_| false),
+            vec!["/repos/real".to_owned()],
+            "clusters, namespaces, malformed members, and non-string paths are ignored"
+        );
+        assert!(missing_scope_paths(&Value::Null, |_| false).is_empty());
+    }
+
+    /// The framing carries the EC-16 marker verbatim per missing path and
+    /// says what the marker means; nothing missing frames nothing, so the
+    /// common brief rides verbatim.
+    #[test]
+    fn scope_framing_lists_each_missing_path_with_the_host_marker() {
+        assert_eq!(
+            scope_framing(&[], "lab"),
+            String::new(),
+            "nothing missing is no framing at all"
+        );
+        let framing = scope_framing(
+            &["/repos/gone".to_owned(), "/docs/gone".to_owned()],
+            "lab-box",
+        );
+        assert!(
+            framing.contains("- `/repos/gone` (missing on lab-box)\n"),
+            "the repo line carries the marker verbatim: {framing}"
+        );
+        assert!(
+            framing.contains("- `/docs/gone` (missing on lab-box)\n"),
+            "the docs line carries the marker verbatim: {framing}"
+        );
+        assert!(
+            framing.starts_with("## Worker host scope check\n"),
+            "the framing is headed as the worker's own, not service scope text: {framing}"
+        );
+    }
+
+    /// The adapter's prompt: the brief's markdown verbatim when nothing
+    /// is missing; verbatim plus the framing after one blank line when
+    /// paths are missing. The framing is EC-16's only effect — the turn
+    /// proceeds either way.
+    #[test]
+    fn the_adapter_prompt_appends_the_framing_only_for_missing_paths() {
+        assert_eq!(
+            prompt_with_scope_framing("the prompt", &[], "lab"),
+            "the prompt",
+            "nothing missing leaves the prompt verbatim"
+        );
+        let missing = vec!["/repos/gone".to_owned()];
+        assert_eq!(
+            prompt_with_scope_framing("the prompt", &missing, "lab"),
+            format!("the prompt\n\n{}", scope_framing(&missing, "lab")),
+            "the framing rides after a blank line, whole"
+        );
+    }
+
+    /// The real probe the serving path passes: an existing directory is
+    /// never reported missing, a path that was never created is — the
+    /// stat is a plain existence check, and a missing path yields a
+    /// framing line, not an error.
+    #[test]
+    fn the_real_stat_reports_only_absent_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("repo");
+        std::fs::create_dir(&existing).unwrap();
+        let absent = root.path().join("never-created");
+        let scope = json!({
+            "repos": [
+                {"path": existing.display().to_string()},
+                {"path": absent.display().to_string()}
+            ]
+        });
+        let missing = missing_scope_paths(&scope, |path| std::path::Path::new(path).exists());
+        assert_eq!(missing, vec![absent.display().to_string()]);
+        let framing = scope_framing(&missing, "codinghome");
+        assert!(framing.contains(&format!(
+            "- `{}` (missing on codinghome)\n",
+            absent.display()
+        )));
+    }
+
+    /// The host marker must always name something: an empty or blank
+    /// hostname degrades to a placeholder rather than an empty marker.
+    #[test]
+    fn host_hostname_names_a_host() {
+        let host = host_hostname();
+        assert!(!host.trim().is_empty());
+        assert_eq!(host, host.trim());
     }
 }

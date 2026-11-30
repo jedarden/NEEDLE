@@ -540,7 +540,15 @@ version = 1
 # park, and the operator-performs-step phrase family still parks while a
 # delivered commit keeps exempting the re-pluck. Raised +6 so concurrent
 # workers' in-flight unit tests stay under the ceiling while they land.
-max_tests = 4378
+# +6 EC-16 worker-side scope framing contracts (needle-0d7f9a37): the scope
+# walk probes repos then docs with duplicates collapsed and pathless entries
+# skipped, tolerates malformed members, the framing carries the
+# "(missing on <host>)" marker verbatim under the worker's own heading, the
+# prompt appends it only when something is missing, the real stat reports
+# only absent paths, and the host marker always names a host. Raised +6 so
+# concurrent workers' in-flight unit tests stay under the ceiling while
+# they land.
+max_tests = 4384
 
 [tier_budget]
 # +1 source-level guard for in-process Worker/Explore isolation
