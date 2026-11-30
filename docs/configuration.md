@@ -85,6 +85,14 @@ This guide covers the most commonly used configuration options.
 
 ### LOOM (Weft) Configuration
 
+> **Retired 2026-11-30.** LOOM was retired by operator decision the same day
+> this rollout was documented: the deployment, database, attachments bucket,
+> Authentik client, and CI are removed from `declarative-config` (LOOM bead
+> `loom-3235cb97`), and LOOM will be rebuilt as the operator decision inbox
+> (`jedarden/research` → `operator-decision-inbox/`). The `loom:` block below
+> still parses in this binary's config — the Weft code ships — but there is no
+> LOOM server to poll. Leave `enabled: false` (the default).
+
 The `loom:` block may appear in the global config or a workspace `.needle.yaml`;
 workspace values override matching global fields. The default is disabled. Set
 the token file to mode `0600` and provision it through the operator's secret
