@@ -7827,7 +7827,6 @@ impl Worker {
                 let mut live_candidate = candidate;
                 if tier_b.failed("StrandRunner") {
                     live_candidate.strands = self.config.strands.clone();
-                    live_candidate.loom = self.config.loom.clone();
                 }
                 if tier_b.failed("OutcomeHandler") {
                     live_candidate.outcome = self.config.outcome.clone();
@@ -7977,19 +7976,9 @@ impl Worker {
         // a few strand thresholds are classified live, rebuilding on any
         // `strands` change keeps every strand's cached config coherent.
         let strands_changed = config_values_differ(&self.config.strands, &candidate.strands);
-        // Weft owns a config snapshot inside StrandRunner. Tier-A LOOM edits
-        // therefore rebuild the runner at this cycle boundary; Tier-C endpoint
-        // and token-file edits stay pinned to the boot snapshot until restart.
-        let mut candidate_loom = candidate.loom.clone();
-        candidate_loom.base_url = self.config.loom.base_url.clone();
-        candidate_loom.token_file = self.config.loom.token_file.clone();
-        let loom_changed = config_values_differ(&self.config.loom, &candidate_loom);
-        if strands_changed || loom_changed {
+        if strands_changed {
             let mut component_config = self.config.clone();
-            if strands_changed {
-                component_config.strands = candidate.strands.clone();
-            }
-            component_config.loom = candidate_loom;
+            component_config.strands = candidate.strands.clone();
             let worker_id = self.qualified_id();
             let state_root = crate::state_dir::root_for(&component_config.workspace.home);
             let registry = Registry::default_location(&state_root);
@@ -8149,44 +8138,6 @@ impl Worker {
         replace!("agent.timeout", next.agent.timeout, candidate.agent.timeout);
         replace!("agent.routing", next.agent.routing, candidate.agent.routing);
         replace!("post_push_ci", next.post_push_ci, candidate.post_push_ci);
-        replace!("loom.enabled", next.loom.enabled, candidate.loom.enabled);
-        replace!(
-            "loom.worker_name",
-            next.loom.worker_name,
-            candidate.loom.worker_name
-        );
-        replace!("loom.position", next.loom.position, candidate.loom.position);
-        replace!(
-            "loom.poll_interval_secs",
-            next.loom.poll_interval_secs,
-            candidate.loom.poll_interval_secs
-        );
-        replace!(
-            "loom.lease_secs",
-            next.loom.lease_secs,
-            candidate.loom.lease_secs
-        );
-        replace!(
-            "loom.heartbeat_secs",
-            next.loom.heartbeat_secs,
-            candidate.loom.heartbeat_secs
-        );
-        replace!(
-            "loom.workspace_root",
-            next.loom.workspace_root,
-            candidate.loom.workspace_root
-        );
-        replace!(
-            "loom.scratch_dir",
-            next.loom.scratch_dir,
-            candidate.loom.scratch_dir
-        );
-        replace!(
-            "loom.serve_strands",
-            next.loom.serve_strands,
-            candidate.loom.serve_strands
-        );
-
         // Worker fields declared Tier A. Identity, launch, and reload-poller
         // settings are Tier C and therefore intentionally excluded.
         replace!(
@@ -11275,8 +11226,6 @@ mod tests {
         let running_max_workers = worker.config.worker.max_workers;
         let running_workspace_home = worker.config.workspace.home.clone();
         let running_telemetry_enabled = worker.config.telemetry.file_sink.enabled;
-        let running_loom_base_url = worker.config.loom.base_url.clone();
-        let running_loom_token_file = worker.config.loom.token_file.clone();
 
         let mut candidate = worker.config.clone();
         candidate.agent.timeout += 1;
@@ -11286,23 +11235,10 @@ mod tests {
         candidate.worker.max_workers = running_max_workers + 1;
         candidate.workspace.home = PathBuf::from("/tmp/reloaded-home");
         candidate.telemetry.file_sink.enabled = !running_telemetry_enabled;
-        candidate.loom.enabled = true;
-        candidate.loom.position = crate::config::LoomPosition::BeforePluck;
-        candidate.loom.base_url.push_str("/reload");
-        candidate.loom.token_file.push("-reload");
-        candidate.loom.serve_strands.insert(
-            "advisor".to_string(),
-            crate::config::LoomServeStrand {
-                adapter: "claude-print".to_string(),
-                model: Some("claude-sonnet-5".to_string()),
-            },
-        );
-
         let mut runtime_candidate = candidate.clone();
         runtime_candidate.agent.adapters_dir = running_adapters_dir.clone();
         let rebuild = worker.rebuild_tier_b_components(&runtime_candidate);
         assert!(rebuild.failures.is_empty());
-        assert_eq!(worker.strands.strand_names().first(), Some(&"weft"));
         let changed_keys = worker.apply_tier_a_config(&candidate);
 
         assert_eq!(worker.config.agent.timeout, running_agent_timeout + 1);
@@ -11311,19 +11247,6 @@ mod tests {
         assert!(changed_keys.contains(&"agent.timeout".to_string()));
         assert!(changed_keys.contains(&"worker.idle_timeout".to_string()));
         assert!(changed_keys.contains(&"budget.warn_usd".to_string()));
-        assert!(changed_keys.contains(&"loom.serve_strands".to_string()));
-        assert!(changed_keys.contains(&"loom.position".to_string()));
-        assert!(worker.config.loom.enabled);
-        assert_eq!(
-            worker.config.loom.position,
-            crate::config::LoomPosition::BeforePluck
-        );
-        assert_eq!(
-            worker.config.loom.serve_strands,
-            candidate.loom.serve_strands
-        );
-        assert_eq!(worker.config.loom.base_url, running_loom_base_url);
-        assert_eq!(worker.config.loom.token_file, running_loom_token_file);
         assert_eq!(worker.config.agent.adapters_dir, running_adapters_dir);
         assert_eq!(worker.config.worker.max_workers, running_max_workers);
         assert_eq!(worker.config.workspace.home, running_workspace_home);

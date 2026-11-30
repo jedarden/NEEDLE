@@ -4289,7 +4289,7 @@ mod tests {
         adapters.insert(adapter.name.clone(), adapter.clone());
         let dispatcher = Dispatcher::with_adapters(
             adapters,
-            crate::telemetry::Telemetry::new("weft-turn-limit-test".into()),
+            crate::telemetry::Telemetry::new("unclaimed-turn-limit-test".into()),
             30,
         );
         let prompt = BuiltPrompt {

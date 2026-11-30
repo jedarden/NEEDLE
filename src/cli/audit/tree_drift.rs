@@ -6,7 +6,7 @@
 //! move left the index and working tree where they were, so every file the
 //! skipped commits changed now read as a staged *revert* of those commits. By
 //! the time a person looked, the checkout was 85 files and 9,959 lines behind
-//! HEAD (Weft, file contention and the LOOM config absent on disk), and any
+//! HEAD (multiple committed features absent on disk), and any
 //! pathspec commit of one of those files silently undid somebody else's
 //! commit. Workers noticed and "preserved" it; nothing reported it.
 //!

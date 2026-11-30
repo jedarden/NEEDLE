@@ -108,7 +108,6 @@ This re-baseline accepts:
 - [ADR-028: Carry a renewable fenced claim handle through every attempt](../adr/028-renewable-fenced-claim-handle.md)
 - [ADR-029: Improvements are proposed from ledger evidence and kept only by measured impact](../adr/029-measured-autonomous-improvement-loop.md)
 - [ADR-030: Attempt accounting is complete: decomposition, killed attempts and red baselines are classified, never credited](../adr/030-complete-attempt-accounting.md)
-- [ADR-031: Weft work performed without a bead](../adr/031-weft-work-performed-without-bead.md)
 - [ADR-032: Authoritative operator explanations](../adr/032-authoritative-operator-explanations.md)
 - [ADR-033: Verified first-outcome onboarding](../adr/033-verified-first-outcome-onboarding.md)
 - [ADR-034: Separate execution and verification capacity](../adr/034-capacity-aware-execution-and-verification.md)

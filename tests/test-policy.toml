@@ -1,20 +1,6 @@
 version = 1
 
 # These ceilings are deliberate review gates, not aspirational coverage goals.
-# +3 Weft runtime contracts (needle-52adccb4): before/after waterfall placement,
-# all five agent-event names and payloads, and recoverable transport/5xx vs auth
-# classification. Reviewer approved the exact unit ceiling increase to 4198.
-# +1 LOOM conformance replay (needle-980afbb6): both 14-case translation
-# tables, mock list/claim/brief/heartbeat/complete flows for both adapters,
-# and a scheduled heartbeat. Reviewer approved the exact +1 increase to 4199.
-# +3 EC-05 parse-ladder contracts (needle-216baf70): normalize fenced JSON,
-# preserve bare text verbatim while omitting post_summary, and make empty_reply
-# retryable only on first-output timeout. The tests replay local contract fixtures.
-# +6 table-driven Weft capability, denial, and billing-safety contracts
-# (needle-6aa1ccf1): Claude capability/settings translation, scoped docs,
-# Codex read-only/no-network settings, unknown capability refusal, denied-path
-# overlap refusal, and serve_strands adapter-definition lint through config
-# validation. These pure boundary contracts belong in the unit tier.
 # Raise one only when a reviewer agrees that the named tier is the cheapest
 # correct home for the added behavior. Counts are literal Rust test attributes.
 [unit]
@@ -24,9 +10,6 @@ version = 1
 # +2 reviewed fleet-productivity regressions (needle-52c49ec1): dirty Node
 # work without a verifier and ready Explore work beside a slow probe. Both
 # exercise private runtime seams; the unit tier is the cheapest correct home.
-# +4 Weft executor contracts (needle-04e4eaa7): fail-safe command shaping,
-# Codex JSONL max-turn termination, bounded authenticated attachment download,
-# and turn scratch path/cleanup behavior.
 # +4 for the Explore claimability/rotation scan-order contracts
 # (needle-4193db57): three worker_scan_order rotation suites and one
 # admit_candidates excluded-id suite in src/strand/explore.rs. These belong in
@@ -1198,13 +1181,6 @@ kind = "global-env"
 max_occurrences = 1
 owner = "needle-c10bd848"
 reason = "The probe-schedule and gate-health state roots resolve from HOME, so the tests pin a temporary one under the repository-wide environment lock to keep fixture state out of the live fleet's ~/.needle."
-
-[[unit_exception]]
-path = "src/strand/mod.rs"
-kind = "sleep"
-max_occurrences = 1
-owner = "needle-980afbb6"
-reason = "The replay executor waits past the configured heartbeat interval so the mock API observes the scheduled heartbeat before completion."
 
 [[unit_exception]]
 path = "src/scratch_sweep.rs"

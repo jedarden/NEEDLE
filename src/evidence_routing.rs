@@ -1610,7 +1610,7 @@ mod tests {
         assert_eq!(pdftract.choice.adapter, "flash");
         assert_eq!(pdftract.scope, DecisionScope::Workspace);
 
-        // Below the floor in LOOM: fleet evidence decides, and says so.
+        // Below the floor in this workspace: fleet evidence decides, and says so.
         let loom = choose_scoped(
             "flash",
             &scoped_cfg(),
