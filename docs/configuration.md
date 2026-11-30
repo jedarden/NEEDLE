@@ -93,13 +93,55 @@ file when authenticating, and token contents must never be logged.
 
 See [`docs/examples/loom.yaml`](examples/loom.yaml) for a complete example.
 
+For the first dedicated LOOM worker on **codinghome** (the host that replaced
+ex44), use this `loom:` block in its worker config:
+
+```yaml
+loom:
+  enabled: true
+  base_url: https://loom.ardenone.com
+  token_file: ~/.config/needle/loom.token
+  worker_name: "" # Empty uses the NEEDLE worker name.
+  position: before_pluck
+  poll_interval_secs: 2
+  lease_secs: 120
+  heartbeat_secs: 30
+  workspace_root: /home/coding
+  scratch_dir: ~/.cache/needle/weft
+  serve_strands:
+    advisor: { adapter: claude-print, model: claude-sonnet-5 }
+    scribe: { adapter: claude-print, model: claude-sonnet-5 }
+    reflect: { adapter: claude-print, model: claude-opus-5 }
+    courier: { adapter: none }
+```
+
+Keep `position: after_pluck` on **lab and every other host** until the operator
+promotes one; it is also the fleet default. `before_pluck` polls LOOM at the
+start of each waterfall cycle, ahead of bead selection. `after_pluck` polls
+only after Pluck finds no bead, before Mend. The target for an `advisor` reply
+to appear within **90 seconds** depends on the dedicated codinghome
+`before_pluck` worker being up, polling every 2 seconds, and serving `advisor`
+through `claude-print` with Sonnet 5. Other `after_pluck` workers are
+best-effort capacity and are not measured against that target.
+
+For Claude Code turns, map strands to `claude-print`: it drives the interactive
+TUI over a PTY and bills the subscription. `claude -p` / `--print` bills the
+Agent SDK credit pool and must not be used for LOOM turns. Weft polls the
+worker endpoints in LOOM's plan §14.2: it claims a turn, fetches a versioned
+Brief with `prompt_markdown`, limits, scope, and a harness-neutral envelope,
+then posts a Completion recording the actual `adapter.name` and
+`adapter.model`. The worker's `serve_strands` mapping takes precedence over
+the Brief's advisory `model_hint`.
+
+Token minting, delivery to the mode-0600 `token_file`, and verification are in
+`~/LOOM/docs/notes/worker-onboarding.md`. Never put a token value in this YAML.
+
 When enabled, `serve_strands` must contain at least one mapping. Adapter names
 must resolve to a built-in or configured adapter; `adapter: none` is the
-adapter-free courier mapping and omits `model`. `position: before_pluck`
-places Weft first in the waterfall; `after_pluck` places it between Pluck and
-Mend. LOOM transport and server failures use the bounded retry schedule, emit
-`weft.unreachable`, then fall through so local selection continues. The
-`weft.claimed`, `weft.completed`, `weft.failed`, and `weft.lease_lost`
+adapter-free courier mapping and omits `model`. LOOM transport and server
+failures use the bounded retry schedule, emit `weft.unreachable`, then fall
+through so local selection continues. The `weft.claimed`, `weft.completed`,
+`weft.failed`, and `weft.lease_lost`
 events record turn lifecycle transitions without token or prompt contents.
 
 LOOM runtime settings are applied at the next cycle boundary, including
