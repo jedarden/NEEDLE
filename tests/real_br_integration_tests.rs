@@ -2564,12 +2564,22 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
     // Deterministic adapter: closes the canary and exits. Claimed bead-rs
     // issues require the live fencing epoch on a mutating close, so capture it
     // after the worker claims the canary instead of using a stale constant.
+    //
+    // timeout_secs (and the worker `agent.timeout` below) must absorb CI
+    // contention, not just the calm box: the fixture agent's `show`/`close`
+    // bead-CLI calls serialize on the workspace-exclusive store lock, and on a
+    // 91-99%-memory-reserved CI node those calls were measured past 30s
+    // (needle-6c3c83b2 diagnosis). A 30s deadline killed slow-but-correct
+    // fixture agents, failed the attempt, released the claim, and re-claimed —
+    // the observed "exactly one claim expected - left: 5, right: 1"
+    // over-claim. 120s keeps the deadline meaningful (a genuinely wedged agent
+    // still fails) while absorbing ~4x the measured CI CLI latency.
     let adapters = home.join(".config/needle/adapters");
     std::fs::create_dir_all(&adapters)?;
     std::fs::write(
         adapters.join("sat-agent.yaml"),
         format!(
-            "name: sat-agent\ndescription: deterministic closer for the saturated-host fixture\nagent_cli: /bin/true\ninvoke_template: \"cd {{workspace}} && CLAIM=$({} show {{bead_id}} --json) && TOKEN=${{CLAIM#*claim_epoch}} && TOKEN=${{TOKEN#*:}} && TOKEN=${{TOKEN%%,*}} && test -n $TOKEN && {} close {{bead_id}} --reason 'closed by saturated-host fixture\\n\\n```verified:\\ntrue exit=0\\n```' --fencing-token $TOKEN --no-auto-flush\"\ntimeout_secs: 30\nprovider: local\nmodel: e2e\n",
+            "name: sat-agent\ndescription: deterministic closer for the saturated-host fixture\nagent_cli: /bin/true\ninvoke_template: \"cd {{workspace}} && CLAIM=$({} show {{bead_id}} --json) && TOKEN=${{CLAIM#*claim_epoch}} && TOKEN=${{TOKEN#*:}} && TOKEN=${{TOKEN%%,*}} && test -n $TOKEN && {} close {{bead_id}} --reason 'closed by saturated-host fixture\\n\\n```verified:\\ntrue exit=0\\n```' --fencing-token $TOKEN --no-auto-flush\"\ntimeout_secs: 120\nprovider: local\nmodel: e2e\n",
             pinned_bead.display(),
             pinned_bead.display()
         ),
@@ -2583,7 +2593,7 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
     std::fs::write(
         home.join(".config/needle/config.yaml"),
         format!(
-            "agent:\n  default: sat-agent\n  timeout: 30\n  adapters_dir: {}\n  routing: null\nworker:\n  idle_action: exit\n  allow_exit_without_supervisor: true\n  enforce_shipped_work: false\n  cpu_load_warn: 1.0\n  memory_free_warn_mb: 64\nworkspace:\n  home: {}\nstrands:\n  explore:\n    enabled: false\n    workspace_root: {}\n    workspaces: []\n  splice:\n    enabled: false\n  reflect:\n    enabled: false\ntelemetry:\n  file_sink:\n    enabled: true\n    log_dir: {}\n",
+            "agent:\n  default: sat-agent\n  timeout: 120\n  adapters_dir: {}\n  routing: null\nworker:\n  idle_action: exit\n  allow_exit_without_supervisor: true\n  enforce_shipped_work: false\n  cpu_load_warn: 1.0\n  memory_free_warn_mb: 64\nworkspace:\n  home: {}\nstrands:\n  explore:\n    enabled: false\n    workspace_root: {}\n    workspaces: []\n  splice:\n    enabled: false\n  reflect:\n    enabled: false\ntelemetry:\n  file_sink:\n    enabled: true\n    log_dir: {}\n",
             adapters.display(),
             home.join(".needle").display(),
             root.path().display(),

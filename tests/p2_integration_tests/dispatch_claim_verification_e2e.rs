@@ -667,8 +667,17 @@ fn write_adapter(adapter_dir: &Path, bead_binary: &Path) {
     // (`NEEDLE_ATTEMPT_ID` comes in through the child environment), captures
     // the prompt it was handed on stdin, and then either fails, hangs past
     // the adapter timeout, or delivers the external close — mode-dependent.
+    //
+    // timeout_secs must absorb CI contention, not just the calm-box happy
+    // path: on a 91-99%-memory-reserved CI node the full worker boot+claim
+    // was measured at 65.93s (needle-6c3c83b2 diagnosis), so a 10s adapter
+    // timeout misclassified slow-but-successful fixture agents as timeouts,
+    // released the claim, and re-dispatched — the observed over-dispatch
+    // ("exactly one agent spawn - left: 3, right: 1"). 120s gives a slow
+    // agent 12x the measured CI budget while the agent-hang sleep (301s)
+    // still exceeds it deterministically.
     let adapter = format!(
-        "name: {ADAPTER_NAME}\nagent_cli: /bin/sh\ninvoke_template: >\n  cd {{workspace}} && echo \"spawned ${{NEEDLE_ATTEMPT_ID:-none}}\" >> {MARKER} && cat > .needle-attempt-prompt.txt && if [ \"${{NEEDLE_FIXTURE_MODE:-}}\" = \"agent-hang\" ]; then sleep 31; elif [ \"${{NEEDLE_FIXTURE_MODE:-}}\" = \"agent-fail\" ]; then exit 1; fi && {} close {{bead_id}} --reason 'fixture agent completed' --fencing-token $NEEDLE_BEAD_FENCING_TOKEN\ntimeout_secs: 10\nprovider: local\nmodel: fixture\n",
+        "name: {ADAPTER_NAME}\nagent_cli: /bin/sh\ninvoke_template: >\n  cd {{workspace}} && echo \"spawned ${{NEEDLE_ATTEMPT_ID:-none}}\" >> {MARKER} && cat > .needle-attempt-prompt.txt && if [ \"${{NEEDLE_FIXTURE_MODE:-}}\" = \"agent-hang\" ]; then sleep 301; elif [ \"${{NEEDLE_FIXTURE_MODE:-}}\" = \"agent-fail\" ]; then exit 1; fi && {} close {{bead_id}} --reason 'fixture agent completed' --fencing-token $NEEDLE_BEAD_FENCING_TOKEN\ntimeout_secs: 120\nprovider: local\nmodel: fixture\n",
         yaml_path(bead_binary)
     );
     let adapter = adapter.replace("'fixture agent completed'", FIXTURE_CLOSE_REASON);
@@ -752,7 +761,14 @@ if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-back
   # Claim acquisition consumes several show calls before the dispatch gates.
   # Mutate every later read so whichever final verification stage is reached
   # observes the requested failure, while earlier claim establishment remains
-  # valid.
+  # valid. The threshold is load-bearing in both directions: it must stay
+  # above the calm claim-establishment sequence AND at or below the first
+  # post-establishment verification read. It is NOT contention headroom:
+  # raising it past the real verify-read position would let the gates read
+  # valid data and dispatch an agent the failure matrix must never spawn,
+  # failing the zero-spawn assertions instead of the CI red it targets
+  # (needle-6c3c83b2 diagnosis; CI's enumerated dispatch failures were the
+  # adapter-timeout and boot-budget classes, not this threshold).
   if [ "$count" -ge 8 ]; then
     case "$mode" in
       issue-not-found)
@@ -1484,7 +1500,14 @@ fn run_otlp_probe(fixture: &Fixture, command: &mut Command) -> Output {
         .stdout(fs::File::create(&stdout_path).expect("create isolated stdout capture"))
         .stderr(fs::File::create(&stderr_path).expect("create isolated stderr capture"));
     let mut child = OtlpProbeChild(Some(command.spawn().expect("spawn isolated OTLP worker")));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Boot budget must track CI resources, not the calm box: the CI
+    // measurement of this contract's worker (boot + claim + OTLP probe) was
+    // 65.93s on a 91-99%-memory-reserved node, so the calm-box 60s deadline
+    // expired first and misreported a slow-but-correct boot as a contract
+    // violation. 300s keeps the assertion meaningful (a genuinely hung
+    // worker still fails) while absorbing ~4.5x the measured CI boot time
+    // (needle-6c3c83b2 diagnosis, Class B).
+    let deadline = Instant::now() + Duration::from_secs(300);
     let status = loop {
         if let Some(status) = child
             .0
