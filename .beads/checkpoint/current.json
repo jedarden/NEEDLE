@@ -1,18 +1,18 @@
 {
   "active_root": {
-    "path": "objects/3b20762b728e0d838418f49c321d97fd0e2a9a042cf44465dd32464f2625525d.jsonl",
-    "sha256": "3b20762b728e0d838418f49c321d97fd0e2a9a042cf44465dd32464f2625525d"
+    "path": "objects/6b7e7202f0b341c9fc5a38440266b45b09eb8d4e7b29f1da1ca45848b192a0c5.jsonl",
+    "sha256": "6b7e7202f0b341c9fc5a38440266b45b09eb8d4e7b29f1da1ca45848b192a0c5"
   },
   "added_paths": [
-    "objects/3b20762b728e0d838418f49c321d97fd0e2a9a042cf44465dd32464f2625525d.jsonl"
+    "objects/6b7e7202f0b341c9fc5a38440266b45b09eb8d4e7b29f1da1ca45848b192a0c5.jsonl"
   ],
   "attempt_outcome_count": 1061,
-  "created_at": "2026-12-01T02:40:56.757977759Z",
+  "created_at": "2026-12-01T10:40:46.348947975Z",
   "deleted_paths": [
-    "objects/6d4c4e0a1dffef2101e13245cc6e6b4f742ca17c21f11ae4f4f0e38a099d7e82.jsonl"
+    "objects/67d2208e8f3b323e59c0a1354c7c62da220d577573af7ef68dac11a278fab95b.jsonl"
   ],
-  "event_count": 41445,
-  "generation_id": "gen-b5afc0daad8facc3340b1acdbd89c71f",
+  "event_count": 41449,
+  "generation_id": "gen-867b06972631c1307c7b428dd3dd484a",
   "issue_count": 3424,
   "mode": "monolithic",
   "receipt_count": 0,
@@ -22,7 +22,7 @@
     "forensic.jsonl"
   ],
   "schema_version": 1,
-  "snapshot_sequence": 41445,
+  "snapshot_sequence": 41449,
   "store_uuid": "8bc2f8fe-6018-36a1-5555-6b38232a1155",
-  "total_record_count": 45954
+  "total_record_count": 45958
 }
