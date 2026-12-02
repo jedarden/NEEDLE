@@ -294,14 +294,14 @@ impl Fixture {
     fn show_counts(&self) -> String {
         let mut counts = vec![format!(
             "home={}",
-            fs::read_to_string(self.home_workspace.join(".needle-claim-show-count"))
+            fs::read_to_string(self.home_workspace.join(".needle-claimed-show-count"))
                 .unwrap_or_else(|_| "0".to_string())
                 .trim()
         )];
         if let Some(remote) = &self.remote_workspace {
             counts.push(format!(
                 "remote={}",
-                fs::read_to_string(remote.join(".needle-claim-show-count"))
+                fs::read_to_string(remote.join(".needle-claimed-show-count"))
                     .unwrap_or_else(|_| "0".to_string())
                     .trim()
             ));
@@ -388,8 +388,30 @@ impl Fixture {
                 .args(["show", bead_id, "--json"]),
             "read fixture bead state",
         );
-        let record: Value = serde_json::from_slice(&output.stdout)
-            .expect("bead show --json must return a JSON object");
+        // The `show <id> --json` envelope changed shape across bead-rs
+        // releases: the CI-pinned CLI (0.2.6, ci/Dockerfile.ci) wraps the
+        // record in a top-level array, newer builds return the record object
+        // directly. Production claim parsing accepts both
+        // (src/bead_store/cli_store.rs); the fixture must too, or every
+        // assertion behind this read is masked by a parse panic under CI
+        // (needle-0fdbfdea enumeration, class D).
+        let parsed: Value = serde_json::from_slice(&output.stdout)
+            .expect("bead show --json must return valid JSON");
+        let record = match parsed {
+            Value::Array(items) => {
+                assert_eq!(
+                    items.len(),
+                    1,
+                    "bead show --json must return exactly the requested bead"
+                );
+                items
+                    .into_iter()
+                    .next()
+                    .expect("the length assertion above guarantees one element")
+            }
+            record @ Value::Object(_) => record,
+            other => panic!("bead show --json must return an array or object, got: {other}"),
+        };
         assert_eq!(
             record["id"], bead_id,
             "bead show --json must return the requested bead"
@@ -720,23 +742,41 @@ trap 'trace "exit=$?" "$*"' EXIT
 # `claim`) under the workspace-exclusive .beads/needle-sync.lock, so a worker
 # parked there blocks its peer from ever reaching the barrier, and the race
 # was decided by 30s timeouts instead (needle-8a617ae2). `show` is not
-# lock-guarded. If the peer never arrives (a much slower boot), the wait ends
-# below NEEDLE's 30s CLI timeout and the call proceeds unsynchronized, which
-# the test allows: only one worker then enters the claim path.
-if [ -n "${NEEDLE_FIXTURE_CANDIDATE_BARRIER:-}" ] && [ "${1:-}" = "show" ] &&
-   [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$NEEDLE_FIXTURE_READY_PARTICIPANT" ]; then
+# lock-guarded.
+#
+# Each candidate show offers a fresh 12s rendezvous window while the peer is
+# still missing (needle-e310b1ba): the old code bet the WHOLE synchronization
+# on one 25s window inside a single call, whose budget only made sense as
+# "just under NEEDLE's 30s CLI timeout" — under CI boot contention the window
+# expired, the call itself was already slow, and the 30s CLI timeout killed
+# the claim attempt (both workers exit 0 with an empty claim list). A window
+# that never approaches the CLI timeout cannot lose that race, and re-arming
+# on every candidate show lets the cumulative wait span boot skews far beyond
+# one call's budget. Two expired windows stop the waiting permanently for
+# this participant, so a peer that died before marking cannot stretch the
+# test; the test already tolerates the unsynchronized outcome (only one
+# worker then enters the claim path).
+if [ -n "${NEEDLE_FIXTURE_CANDIDATE_BARRIER:-}" ] && [ "${1:-}" = "show" ]; then
   : > "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$NEEDLE_FIXTURE_READY_PARTICIPANT"
-  remaining=250
-  while [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/first" ] ||
-        [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/second" ]; do
-    if [ "$remaining" -le 0 ]; then
-      trace barrier-expired "$*"
-      break
-    fi
-    remaining=$((remaining - 1))
-    sleep 0.1
-  done
-  trace barrier-released "$*"
+  if [ "$NEEDLE_FIXTURE_READY_PARTICIPANT" = "first" ]; then
+    peer=second
+  else
+    peer=first
+  fi
+  if [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$peer" ] &&
+     [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$NEEDLE_FIXTURE_READY_PARTICIPANT-done" ]; then
+    remaining=120
+    while [ ! -f "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$peer" ]; do
+      if [ "$remaining" -le 0 ]; then
+        trace barrier-expired "$*"
+        : > "$NEEDLE_FIXTURE_CANDIDATE_BARRIER/$NEEDLE_FIXTURE_READY_PARTICIPANT-done"
+        break
+      fi
+      remaining=$((remaining - 1))
+      sleep 0.1
+    done
+    trace barrier-released "$*"
+  fi
 fi
 
 if [ "$mode" = "unavailable-cli" ]; then
@@ -750,26 +790,37 @@ if [ "${1:-}" = "--version" ] && [ "$mode" = "wrong-backend-identity" ]; then
 fi
 
 if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-backend-identity" ] && [ "$mode" != "unavailable-cli" ] && [ "$mode" != "agent-fail" ] && [ "$mode" != "agent-hang" ]; then
-  count_file="$PWD/.needle-claim-show-count"
+  # Phase-marker-keyed failure injection (needle-e310b1ba). The previous
+  # injection keyed on the TOTAL show-call count (>= 8), which assumed a
+  # bounded claim-establishment sequence; under CI contention NEEDLE issues a
+  # different number of reads before the dispatch gates, so the injected
+  # failure could land inside claim establishment (worker fails before the
+  # verification stage the matrix targets) or after it (gates read valid
+  # data and spawn a dispatch the matrix must never see). The stable phase
+  # marker is the bead's own claimed state: reads of an open record are
+  # establishment (selection, pre-claim status, retries) and never advance
+  # the phase; the first read that returns a claimed record is the claim
+  # path's own post-update confirmation, and the SECOND claimed read is the
+  # post-establishment dispatch verification. Inject from the second claimed
+  # read onward — keyed to the phase transition, not to a call budget.
+  raw=$("$native" "$@") || raw=""
+  printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
+  claimed=0
+  if printf '%s' "$raw" | grep -Eq '"claim_epoch"[[:space:]]*:[[:space:]]*[0-9]'; then
+    claimed=1
+  fi
+  count_file="$PWD/.needle-claimed-show-count"
   count=0
   if [ -f "$count_file" ]; then
     count=$(cat "$count_file")
   fi
-  count=$((count + 1))
-  printf '%s\n' "$count" > "$count_file"
+  if [ "$claimed" = "1" ]; then
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+  fi
+  trace "claimed=$count raw_len=${#raw}" "$*"
 
-  # Claim acquisition consumes several show calls before the dispatch gates.
-  # Mutate every later read so whichever final verification stage is reached
-  # observes the requested failure, while earlier claim establishment remains
-  # valid. The threshold is load-bearing in both directions: it must stay
-  # above the calm claim-establishment sequence AND at or below the first
-  # post-establishment verification read. It is NOT contention headroom:
-  # raising it past the real verify-read position would let the gates read
-  # valid data and dispatch an agent the failure matrix must never spawn,
-  # failing the zero-spawn assertions instead of the CI red it targets
-  # (needle-6c3c83b2 diagnosis; CI's enumerated dispatch failures were the
-  # adapter-timeout and boot-budget classes, not this threshold).
-  if [ "$count" -ge 8 ]; then
+  if [ "$count" -ge 2 ]; then
     case "$mode" in
       issue-not-found)
         printf '%s\n' 'issue not found' >&2
@@ -784,28 +835,20 @@ if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-back
         exit 0
         ;;
       status-mismatch)
-        raw=$("$native" "$@")
-        printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
         transformed=$(printf '%s\n' "$raw" | sed -E 's/"status"[[:space:]]*:[[:space:]]*"in_progress"/"status":"open"/')
         printf '%s\n' "$transformed" > "$PWD/.needle-claim-show-transformed"
         printf '%s\n' "$transformed"
         exit 0
         ;;
       assignee-mismatch)
-        raw=$("$native" "$@")
-        printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
         printf '%s\n' "$raw" | sed -E 's/"assignee"[[:space:]]*:[[:space:]]*"[^"]*"/"assignee":"foreign-worker"/'
         exit 0
         ;;
       revision-mismatch)
-        raw=$("$native" "$@")
-        printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
         printf '%s\n' "$raw" | sed -E 's/"revision"[[:space:]]*:[[:space:]]*[0-9]+/"revision":999999/'
         exit 0
         ;;
       epoch-mismatch)
-        raw=$("$native" "$@")
-        printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
         printf '%s\n' "$raw" | sed -E 's/"claim_epoch"[[:space:]]*:[[:space:]]*[0-9]+/"claim_epoch":999999/'
         exit 0
         ;;
@@ -813,6 +856,8 @@ if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-back
         ;;
     esac
   fi
+  printf '%s\n' "$raw"
+  exit 0
 fi
 
 exec "$native" "$@"
