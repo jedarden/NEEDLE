@@ -2502,6 +2502,194 @@ fn is_optional_placeholder(name: &str) -> bool {
     )
 }
 
+/// Marker the bead-route router embeds in its own file header.
+///
+/// The router is installed as `~/.local/bin/bead` — first on PATH for workers
+/// and agents on every fleet host — and forwards bead calls to a single
+/// authority checkout. It recognizes router files (including copies of
+/// itself) with this same marker and never executes them as backends.
+///
+/// Test helpers that run the bead CLI directly under an isolated HOME must
+/// skip the facade too: the router resolves its real backend candidates under
+/// `$HOME`, so under a test HOME none of them exist and every call fails with
+/// `bead-route: no real bead binary found`.
+pub const BEAD_ROUTE_ROUTER_MARKER: &str = "bead-route-router-marker";
+
+/// True when `path` is the bead-route router facade rather than a real
+/// bead-rs binary.
+///
+/// This mirrors the router's own file-recognition contract: the first 4096
+/// bytes of the file begin with a `#!` shebang and contain
+/// [`BEAD_ROUTE_ROUTER_MARKER`]. A file that cannot be read is reported as
+/// not-a-router, so the caller's own spawn diagnostics stay authoritative.
+pub fn is_bead_route_router(path: &Path) -> bool {
+    use std::io::Read;
+
+    let Ok(mut handle) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 4096];
+    let Ok(read) = handle.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..read];
+    head.starts_with(b"#!")
+        && head
+            .windows(BEAD_ROUTE_ROUTER_MARKER.len())
+            .any(|window| window == BEAD_ROUTE_ROUTER_MARKER.as_bytes())
+}
+
+/// First candidate that exists as a file and is not the bead-route router.
+///
+/// [`is_bead_route_router`] only recognizes the router facade itself; a
+/// different wrapper script (a queue fence, a pinning shim) still counts as
+/// usable here because it runs under the caller's real environment. The
+/// explicit `BEAD_RS_BIN` override is deliberately not routed through this
+/// helper — an operator-set path is honored verbatim.
+pub fn first_native_bead_binary<I>(candidates: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file() && !is_bead_route_router(candidate))
+}
+
+/// Discover a native bead-rs binary the way the store and gate test helpers
+/// do: every `bead` on PATH in PATH order, then `$HOME/.cargo/bin/bead` as
+/// the fallback for hosts that do not keep the cargo bin dir on PATH.
+///
+/// Returns `None` when only the router facade (see
+/// [`is_bead_route_router`]) or nothing at all is found; callers decide
+/// whether that is fatal or skippable.
+pub fn discover_native_bead_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(found) = which::which_all("bead") {
+        candidates.extend(found);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/bead"));
+    }
+    first_native_bead_binary(candidates)
+}
+
+#[cfg(test)]
+mod bead_route_router_detection_tests {
+    use super::{first_native_bead_binary, is_bead_route_router, BEAD_ROUTE_ROUTER_MARKER};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn fixture_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("router-detection fixture tempdir")
+    }
+
+    fn write_file(dir: &tempfile::TempDir, name: &str, body: &[u8]) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, body).expect("write router-detection fixture");
+        path
+    }
+
+    fn router_body() -> Vec<u8> {
+        let mut body = b"#!/usr/bin/env -S python3 -I\n".to_vec();
+        body.extend_from_slice(
+            format!(
+                "# {BEAD_ROUTE_ROUTER_MARKER}: this file is the bead-route router, never a real bead binary.\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            b"\"\"\"bead-route: one authoritative live bead store per shared repo.\"\"\"\n",
+        );
+        body
+    }
+
+    #[test]
+    fn router_facade_with_marker_and_shebang_is_detected() {
+        let dir = fixture_dir();
+        let path = write_file(&dir, "bead", &router_body());
+        assert!(is_bead_route_router(&path));
+    }
+
+    #[test]
+    fn marker_without_a_shebang_is_not_a_router() {
+        let dir = fixture_dir();
+        let path = write_file(
+            &dir,
+            "no-shebang",
+            format!("# {BEAD_ROUTE_ROUTER_MARKER}: marker alone is not enough\n").as_bytes(),
+        );
+        assert!(!is_bead_route_router(&path));
+    }
+
+    #[test]
+    fn shebang_without_the_marker_is_a_real_binary() {
+        let dir = fixture_dir();
+        let path = write_file(
+            &dir,
+            "wrapper",
+            b"#!/bin/sh\nexec /usr/local/bin/bead-rs \"$@\"\n",
+        );
+        assert!(!is_bead_route_router(&path));
+    }
+
+    #[test]
+    fn elf_header_without_the_marker_is_a_real_binary() {
+        let dir = fixture_dir();
+        let path = write_file(&dir, "bead-rs", b"\x7fELF\x02\x01\x01\x00truncated");
+        assert!(!is_bead_route_router(&path));
+    }
+
+    #[test]
+    fn marker_beyond_the_4096_byte_header_window_is_not_detected() {
+        let dir = fixture_dir();
+        let mut body = vec![0u8; 4096];
+        body[0] = b'#';
+        body[1] = b'!';
+        body.extend_from_slice(BEAD_ROUTE_ROUTER_MARKER.as_bytes());
+        let path = write_file(&dir, "late-marker", &body);
+        assert!(!is_bead_route_router(&path));
+    }
+
+    #[test]
+    fn unreadable_and_missing_paths_are_not_routers() {
+        let dir = fixture_dir();
+        let missing = dir.path().join("does-not-exist");
+        assert!(!is_bead_route_router(&missing));
+        // Reading a directory fails, so it cannot carry the router header.
+        assert!(!is_bead_route_router(dir.path()));
+    }
+
+    #[test]
+    fn first_native_bead_binary_skips_a_router_facade_for_a_later_candidate() {
+        let dir = fixture_dir();
+        let router = write_file(&dir, "bead", &router_body());
+        let real = write_file(&dir, "cargo-bead", b"#!/bin/sh\nexec real \"$@\"\n");
+        let picked = first_native_bead_binary([router.clone(), real.clone()])
+            .expect("a non-router candidate is picked");
+        assert_eq!(picked, real);
+    }
+
+    #[test]
+    fn first_native_bead_binary_skips_candidates_that_are_not_files() {
+        let dir = fixture_dir();
+        let missing = dir.path().join("missing");
+        let real = write_file(&dir, "bead", b"#!/bin/sh\nexec real \"$@\"\n");
+        let picked =
+            first_native_bead_binary([missing, real.clone()]).expect("file candidate is picked");
+        assert_eq!(picked, real);
+    }
+
+    #[test]
+    fn first_native_bead_binary_returns_none_without_usable_candidates() {
+        let dir = fixture_dir();
+        let router = write_file(&dir, "bead", &router_body());
+        let only_router_dir = dir.path().join("only-router");
+        fs::create_dir(&only_router_dir).expect("create directory candidate");
+        assert!(first_native_bead_binary([router, only_router_dir]).is_none());
+        assert!(first_native_bead_binary(Vec::<PathBuf>::new()).is_none());
+    }
+}
+
 #[cfg(test)]
 mod process_runner_tests {
     use super::{super::builtin_bead_backends, CliBeadStore, EXPLICIT_QUERY_LIMIT};
@@ -4047,12 +4235,13 @@ mod issue_patch_tests {
     }
 
     fn bead_binary() -> PathBuf {
+        // Discovery must yield a real bead-rs binary, not the bead-route
+        // router facade: this test runs the CLI with an isolated HOME, where
+        // the router finds no backend. The explicit BEAD_RS_BIN override is
+        // honored verbatim, exactly as before.
         std::env::var_os("BEAD_RS_BIN")
             .map(PathBuf::from)
-            .or_else(|| which::which("bead").ok())
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo/bin/bead"))
-            })
+            .or_else(super::discover_native_bead_binary)
             .filter(|path| path.is_file())
             .expect("a native bead-rs CLI is required for the store patch test")
     }

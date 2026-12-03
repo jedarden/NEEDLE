@@ -531,21 +531,19 @@ impl Fixture {
 }
 
 fn native_bead_binary() -> PathBuf {
+    // Every fixture command runs this binary with HOME pinned to a private
+    // directory, so the bead-route router facade on PATH cannot find its
+    // backend there. Discovery skips the router and falls back to
+    // $HOME/.cargo/bin/bead. The explicit BEAD_RS_BIN override is honored
+    // verbatim.
     if let Some(path) = std::env::var_os("BEAD_RS_BIN") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return path;
         }
     }
-    if let Ok(path) = which::which("bead") {
-        return path;
-    }
-    let fallback = PathBuf::from("/home/coding/.cargo/bin/bead");
-    assert!(
-        fallback.is_file(),
-        "bead-rs CLI is required for this matrix"
-    );
-    fallback
+    needle::bead_store::discover_native_bead_binary()
+        .expect("bead-rs CLI is required for this matrix")
 }
 
 fn bead_command(binary: &Path, workspace: &Path, home: &Path) -> Command {

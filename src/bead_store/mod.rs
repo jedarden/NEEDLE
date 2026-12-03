@@ -43,7 +43,10 @@ pub use backend::{
     BeadBackendErrorMarkers, BeadBackendQuirk, BeadOperationSpec, ParseShape,
 };
 pub(crate) use cli_store::operation_failed_with;
-pub use cli_store::CliBeadStore;
+pub use cli_store::{
+    discover_native_bead_binary, first_native_bead_binary, is_bead_route_router, CliBeadStore,
+    BEAD_ROUTE_ROUTER_MARKER,
+};
 pub use version_handshake::{check_bead_forge_version, run_version_handshake, VersionCheck};
 
 /// Label prefix of the soft retry cooldown a failed attempt leaves on a bead.
