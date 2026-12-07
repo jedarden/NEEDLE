@@ -7013,18 +7013,20 @@ impl Worker {
             // the historical preserve semantics. Even if lease renewal made
             // ownership uncertain during the slow flush, the retained fencing
             // token can safely try the release; an unprotected claim cannot.
-            let can_attempt_release = if ownership_uncertain {
-                match self.claim_handle.as_ref() {
-                    Some(handle) => {
-                        let handle = handle.lock().await;
-                        handle.bead_id == bead.id && handle.is_protected()
-                    }
-                    None => false,
+            let has_matching_fence = match self.claim_handle.as_ref() {
+                Some(handle) => {
+                    let handle = handle.lock().await;
+                    handle.bead_id == bead.id && handle.is_protected()
                 }
-            } else {
-                true
+                None => false,
             };
-            if can_attempt_release && self.holds_live_claim(&bead.id).await {
+            // A protected release validates ownership atomically at the
+            // backend. Do not make it depend on a separate show() call: that
+            // read has a 30s budget and can time out under the same load that
+            // timed out the flush, leaving the claim untouched.
+            let can_attempt_release = has_matching_fence
+                || (!ownership_uncertain && self.holds_live_claim(&bead.id).await);
+            if can_attempt_release {
                 match self.release_terminal_claim(&bead.id).await {
                     Ok(ClaimRelease::Released | ClaimRelease::AlreadyLeft) => {
                         self.claim_ownership_lost.store(false, Ordering::Release);
@@ -11804,6 +11806,7 @@ mod tests {
         /// called `pause_workspace()` before `apply_bead_action()` runs.
         sync_pause: Mutex<Option<String>>,
         flush_delay: Duration,
+        show_hangs: AtomicBool,
         supports_fenced_release: bool,
         fenced_release_calls: Mutex<usize>,
         /// Every `close` the store was asked to perform, in order.
@@ -11817,6 +11820,7 @@ mod tests {
                 fail_update_description: false,
                 sync_pause: Mutex::new(None),
                 flush_delay: Duration::ZERO,
+                show_hangs: AtomicBool::new(false),
                 supports_fenced_release: false,
                 fenced_release_calls: Mutex::new(0),
                 close_calls: Mutex::new(Vec::new()),
@@ -11855,6 +11859,9 @@ mod tests {
             Ok(self.beads.lock().unwrap().clone())
         }
         async fn show(&self, id: &BeadId) -> Result<Bead> {
+            if self.show_hangs.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
             self.beads
                 .lock()
                 .unwrap()
@@ -11892,13 +11899,18 @@ mod tests {
                 return Ok(ClaimMutationResult::Unsupported);
             }
             *self.fenced_release_calls.lock().unwrap() += 1;
-            let current = self.show(&handle.bead_id).await?;
+            let mut beads = self.beads.lock().unwrap();
+            let current = beads
+                .iter_mut()
+                .find(|bead| bead.id == handle.bead_id)
+                .ok_or_else(|| anyhow::anyhow!("bead not found: {}", handle.bead_id))?;
             if current.status != BeadStatus::InProgress
                 || current.assignee.as_deref() != Some(handle.assignee.as_str())
             {
                 return Ok(ClaimMutationResult::LostOwnership);
             }
-            self.release(&handle.bead_id).await?;
+            current.status = BeadStatus::Open;
+            current.assignee = None;
             Ok(ClaimMutationResult::Applied)
         }
         async fn block(&self, id: &BeadId) -> Result<()> {
@@ -14903,12 +14915,15 @@ mod tests {
         let action = worker.do_handle().await;
         assert_eq!(action, BeadAction::Errored);
         assert!(store.workspace_pause_reason().is_some());
+        // The same store load can make show() exceed its separate 30s
+        // timeout. A retained fence must reach release_claim anyway.
+        store.show_hangs.store(true, Ordering::Release);
         // A renewal probe can become uncertain while the flush waits. The
         // retained fence still allows safe release of this exact claim.
         worker.claim_ownership_lost.store(true, Ordering::Release);
         worker.apply_bead_action(action).await.unwrap();
 
-        let current = store.show(&bead.id).await.unwrap();
+        let current = store.beads.lock().unwrap()[0].clone();
         assert_eq!(current.status, BeadStatus::Open);
         assert_eq!(current.assignee, None);
         assert_eq!(*store.fenced_release_calls.lock().unwrap(), 1);
