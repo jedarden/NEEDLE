@@ -592,6 +592,7 @@ async fn real_bead_rs_explore_discovers_remote_workspace() {
     let config = ExploreConfig {
         enabled: true,
         workspaces: vec![remote_workspace.path().to_path_buf()],
+        tiers: Vec::new(),
         workspace_root: scan_root.path().to_path_buf(),
         rediscovery_cycles: 60,
         starvation_threshold_minutes: 15,
@@ -636,6 +637,7 @@ async fn real_bead_rs_explore_skips_home_workspace() {
     let config = ExploreConfig {
         enabled: true,
         workspaces: vec![home_workspace.path().to_path_buf()],
+        tiers: Vec::new(),
         workspace_root: scan_root.path().to_path_buf(),
         rediscovery_cycles: 60,
         starvation_threshold_minutes: 15,
@@ -677,6 +679,7 @@ async fn real_bead_rs_explore_disabled_returns_no_work() {
     let config = ExploreConfig {
         enabled: false,
         workspaces: vec![remote_workspace.path().to_path_buf()],
+        tiers: Vec::new(),
         workspace_root: scan_root.path().to_path_buf(),
         stale_claim_ttl: 300,
         rediscovery_cycles: 60,

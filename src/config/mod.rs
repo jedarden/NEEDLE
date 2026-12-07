@@ -4531,6 +4531,11 @@ pub struct ExploreConfig {
     #[serde(default)]
     pub workspaces: Vec<PathBuf>,
 
+    /// Ordered roaming priorities. The first matching tier wins; workspaces
+    /// omitted from every tier follow all configured tiers.
+    #[serde(default)]
+    pub tiers: Vec<ExploreTier>,
+
     /// Root path for workspace auto-discovery (when `workspaces` is empty).
     ///
     /// All directories under this path containing a `.beads/` subdirectory
@@ -4590,6 +4595,7 @@ impl Default for ExploreConfig {
         ExploreConfig {
             enabled: Self::default_enabled(),
             workspaces: Vec::new(),
+            tiers: Vec::new(),
             workspace_root: Self::default_workspace_root(),
             rediscovery_cycles: Self::default_rediscovery_cycles(),
             starvation_threshold_minutes: Self::default_starvation_threshold_minutes(),
@@ -4597,6 +4603,53 @@ impl Default for ExploreConfig {
             max_scan_interval_cycles: Self::default_max_scan_interval_cycles(),
             stale_claim_ttl: Self::default_stale_claim_ttl(),
         }
+    }
+}
+
+/// A named group of workspaces with an optional fleet claim-share ceiling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExploreTier {
+    pub name: String,
+    /// Absolute workspace paths or glob patterns. Relative patterns match
+    /// workspace names under `workspace_root`.
+    pub workspaces: Vec<String>,
+    /// Maximum fraction of recent fleet claims, between zero and one.
+    #[serde(default, deserialize_with = "deserialize_explore_max_share")]
+    pub max_share: Option<f64>,
+}
+
+fn deserialize_explore_max_share<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let share = Option::<f64>::deserialize(deserializer)?;
+    if share.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
+        return Err(serde::de::Error::custom(
+            "max_share must be a fraction between 0 and 1",
+        ));
+    }
+    Ok(share)
+}
+
+impl ExploreConfig {
+    /// Return the first configured tier matching a workspace path.
+    pub fn tier_index(&self, workspace: &Path) -> Option<usize> {
+        self.tiers.iter().position(|tier| {
+            tier.workspaces.iter().any(|entry| {
+                let expanded = expand_tilde_str(entry);
+                let pattern = if Path::new(&expanded).is_absolute() {
+                    expanded
+                } else {
+                    self.workspace_root.join(expanded).display().to_string()
+                };
+                glob::Pattern::new(&pattern).is_ok_and(|glob| glob.matches_path(workspace))
+            })
+        })
+    }
+
+    pub fn tier_name(&self, workspace: &Path) -> Option<&str> {
+        self.tier_index(workspace)
+            .map(|index| self.tiers[index].name.as_str())
     }
 }
 
@@ -9293,7 +9346,7 @@ fn validate_mitosis_field(field: &str, key_path: &str) -> Result<(), ConfigError
 
 /// Validate ExploreConfig field names.
 fn validate_explore_field(field: &str, key_path: &str) -> Result<(), ConfigError> {
-    let valid_fields = ["workspace_root", "workspaces"];
+    let valid_fields = ["workspace_root", "workspaces", "tiers"];
     if !valid_fields.contains(&field) {
         return Err(ConfigError::new(
             key_path.to_string(),
@@ -10668,6 +10721,10 @@ impl ConfigLoader {
                     .max_workers
                     .map(|max_workers| max_workers.to_string())
                     .unwrap_or_else(|| "unlimited".to_string()),
+            ),
+            (
+                "strands.explore.tiers",
+                serde_json::to_string(&config.strands.explore.tiers).unwrap_or_default(),
             ),
             (
                 "paths.state_dir",
@@ -12602,6 +12659,7 @@ strands:
         let config = ExploreConfig::default();
         assert!(config.enabled);
         assert!(config.workspaces.is_empty());
+        assert!(config.tiers.is_empty());
         assert_eq!(config.scan_interval_cycles, 1);
         assert_eq!(config.max_scan_interval_cycles, 8);
         // Cross-workspace cleanup shares Mend's claim-TTL default: the same
@@ -12610,6 +12668,29 @@ strands:
             config.stale_claim_ttl,
             MendConfig::default().stale_claim_ttl
         );
+    }
+
+    #[test]
+    fn explore_tiers_parse_and_match_first_path_or_glob() {
+        let root = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "workspace_root: {}\ntiers:\n  - name: top\n    workspaces: [organic-*, /srv/priority]\n  - name: tooling\n    workspaces: [organic-seo, NEEDLE]\n    max_share: 0.25\n",
+            root.path().display()
+        );
+        let config: ExploreConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            config.tier_name(&root.path().join("organic-seo")),
+            Some("top")
+        );
+        assert_eq!(config.tier_name(Path::new("/srv/priority")), Some("top"));
+        assert_eq!(
+            config.tier_name(&root.path().join("NEEDLE")),
+            Some("tooling")
+        );
+        assert_eq!(config.tier_name(&root.path().join("other")), None);
+        assert_eq!(config.tiers[1].max_share, Some(0.25));
+        let invalid = "tiers:\n  - name: tooling\n    workspaces: [NEEDLE]\n    max_share: 1.5\n";
+        assert!(serde_yaml::from_str::<ExploreConfig>(invalid).is_err());
     }
 
     #[test]
@@ -16218,6 +16299,7 @@ timeout_secs: 60
             "strands.mitosis.timeout_triggered",
             "strands.explore.workspace_root",
             "strands.explore.workspaces",
+            "strands.explore.tiers",
             "strands.weave.exclude_workspaces",
             "strands.weave.max_stale_days",
             "strands.learning.global_learnings_file",

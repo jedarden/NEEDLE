@@ -458,12 +458,14 @@ workspaces.extend(deferred_workspaces);
 
 **Current Behavior:**
 
-Workspaces are first **ranked by claimability** (P0 claimable count desc,
-claimable count desc, oldest claimable bead age desc, path asc). Busy,
-gate-degraded, and unreadable workspaces never enter the ranked frontier at
-all. Workspaces with at least one claimable candidate are then **rotated by
-`hash(qualified_id) % len`** (`worker_scan_order`); workspaces without
-claimable candidates are deferred behind them, in ranked order. This ensures:
+With no tiers configured, workspaces are first **ranked by claimability** (P0
+claimable count desc, claimable count desc, oldest claimable bead age desc,
+path asc). Busy, gate-degraded, and unreadable workspaces never enter the
+ranked frontier at all. Workspaces with at least one claimable candidate are
+then **rotated by `hash(qualified_id) % len`** (`worker_scan_order`);
+workspaces without
+claimable candidates are deferred behind them, in ranked order. The empty tier
+configuration retains this ordering. This ensures:
 - A workspace whose candidates are all excluded (assigned, blocked, already
   tried by this worker) cannot consume the first scan slot ahead of a
   workspace that can actually dispatch
@@ -480,6 +482,65 @@ that could permanently starve later workspaces. The shuffle was replaced by
 the ranked rotation above: randomness made starvation *unlikely*, while
 claimability ranking makes it *structural* — an unclaimable workspace cannot
 outrank a claimable one regardless of where a worker's rotation starts.
+
+### 6.3 Operator-Declared Workspace Tiers
+
+`strands.explore.tiers` is an optional ordered list of named tiers. Each tier
+contains `workspaces`: absolute paths or glob patterns, or paths and globs
+relative to `workspace_root`. The first matching tier wins. Workspaces that
+match no tier follow all configured tiers. Tier entries rank *within the
+workspace set Explore already scans*; they do not add a workspace to discovery
+or override a nonempty `strands.explore.workspaces` pin list.
+
+```yaml
+strands:
+  explore:
+    workspace_root: /home/coding
+    workspaces: [] # Discover workspaces under workspace_root
+    tiers:
+      - name: tier1
+        workspaces:
+          - tiktok-engine
+          - organic-seo
+          - youtube-shorts
+          - x-growth
+          - options-trading
+          - prediction-markets
+      - name: tier2
+        workspaces:
+          - slideshow-app-studio
+          - media-buying
+      - name: filler
+        workspaces:
+          - mobile-gaming
+      - name: tooling
+        workspaces:
+          - /home/coding/NEEDLE
+          - HEDDLE
+          - bead-rs
+          - '*-governor'
+        max_share: 0.25
+```
+
+Explore orders claimable roaming work by tier first, then uses its existing
+claimability ranking and per-worker rotation within a tier. Subject to share
+caps, it visits a lower tier only when no higher tier has a claimable
+candidate for that worker. Pluck still checks the worker's home workspace
+first, even when that home is in a lower tier; tiers govern Explore's roaming
+choices.
+
+`max_share` is an optional fraction of accepted fleet claims, measured over
+the last 100 claims in a ledger under the shared NEEDLE state root. When a
+tier's measured share exceeds its cap, Explore defers that tier while another
+tier or an untiered workspace has claimable work. Capped tiers remain
+available when no uncapped candidate exists. A missing tier configuration
+keeps the legacy ordering and does not apply share caps.
+
+The subgov demand producer separately reads NEEDLE's Explore configuration
+and publishes its own per-workspace demand document. Reporting eligible
+backlog by tier requires a change in `subscription-quota-governor` to read
+this tier configuration and annotate or aggregate its demand rows; NEEDLE
+does not publish that document.
 
 ## 7. Cross-Workspace Aggregation
 
@@ -502,7 +563,10 @@ all_candidates.sort_by(|a, b| {
 2. `created_at` (older wins ties)
 3. `id` (deterministic tiebreaker)
 
-**Rationale:** Ensures the highest-priority bead across **all workspaces** wins, not just the first workspace in scan order.
+**Rationale:** With no tiers configured, the highest-priority bead across
+**all workspaces** wins, not just the first workspace in scan order. With
+tiers configured, tier order precedes bead priority; the existing bead sort
+breaks ties within the selected workspace order.
 
 ### 7.2 Why Aggregate Instead of First-Match?
 

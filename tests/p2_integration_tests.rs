@@ -1699,6 +1699,7 @@ async fn explore_discovers_work_in_other_workspace() {
     let config = ExploreConfig {
         enabled: true,
         workspaces: vec![remote_workspace.clone()],
+        tiers: Vec::new(),
         workspace_root: scan_root.path().to_path_buf(),
         rediscovery_cycles: 60,
         starvation_threshold_minutes: 15,

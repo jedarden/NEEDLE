@@ -5596,6 +5596,7 @@ fn config_get_key(config: &Config, key: &str) -> Option<String> {
                 .unwrap_or_else(|| "unlimited".to_string()),
         ),
         "strands.resolve.enabled" => Some(config.strands.resolve.enabled.to_string()),
+        "strands.explore.tiers" => serde_json::to_string(&config.strands.explore.tiers).ok(),
         "strands.resolve.timeout_secs" => Some(config.strands.resolve.timeout_secs.to_string()),
         "strands.resolve.custom_template_path" => Some(
             config
@@ -5650,6 +5651,10 @@ fn config_dump(config: &Config) -> Vec<String> {
         ),
         format!("workspace.default: {}", config.workspace.default.display()),
         format!("workspace.home: {}", config.workspace.home.display()),
+        format!(
+            "strands.explore.tiers: {}",
+            serde_json::to_string(&config.strands.explore.tiers).unwrap_or_default()
+        ),
         format!(
             "workspace.max_workers: {}",
             config
@@ -11248,6 +11253,13 @@ WORKSPACE                                  R1 RETRY  R2 DECOMPOSE  R3 QUARANTINE
         assert!(lines
             .iter()
             .any(|l| l.starts_with("strands.resolve.timeout_secs:")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("strands.explore.tiers:")));
+        assert_eq!(
+            config_get_key(&config, "strands.explore.tiers"),
+            Some("[]".to_string())
+        );
     }
 
     #[test]

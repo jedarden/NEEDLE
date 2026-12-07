@@ -438,6 +438,9 @@ impl ExploreStoreWatcher {
 pub struct ExploreStrand {
     /// Whether this strand is enabled.
     enabled: bool,
+    /// Ordered roaming tiers; empty preserves the legacy candidate order.
+    tier_config: ExploreConfig,
+    tier_claim_root: PathBuf,
     /// Current list of workspace paths to search (in order).
     /// Wrapped in Mutex for interior mutability during re-discovery.
     workspaces: std::sync::Mutex<Vec<PathBuf>>,
@@ -541,7 +544,7 @@ impl ExploreStrand {
         let workspaces = if auto_discovery_mode {
             Self::discover_workspaces(&config.workspace_root)
         } else {
-            config.workspaces
+            config.workspaces.clone()
         };
 
         // Emit WARN if running in pinned mode (non-empty workspaces).
@@ -577,6 +580,8 @@ impl ExploreStrand {
         let workspace_root = config.workspace_root.clone();
         let strand = ExploreStrand {
             enabled: config.enabled,
+            tier_config: config.clone(),
+            tier_claim_root: crate::state_dir::state_root(),
             workspaces: std::sync::Mutex::new(workspaces),
             home_workspace,
             registry,
@@ -647,6 +652,8 @@ impl ExploreStrand {
     ) -> Self {
         ExploreStrand {
             enabled: true,
+            tier_config: ExploreConfig::default(),
+            tier_claim_root: crate::test_fixtures::fixture_root("explore-tier-claims"),
             workspaces: std::sync::Mutex::new(workspaces),
             home_workspace,
             registry,
@@ -694,6 +701,8 @@ impl ExploreStrand {
     ) -> Self {
         ExploreStrand {
             enabled: true,
+            tier_config: ExploreConfig::default(),
+            tier_claim_root: crate::test_fixtures::fixture_root("explore-tier-claims"),
             workspaces: std::sync::Mutex::new(workspaces),
             home_workspace,
             registry,
@@ -1547,6 +1556,63 @@ impl ExploreStrand {
         workspaces
     }
 
+    /// Keep tiers contiguous while retaining the existing worker rotation
+    /// within each tier. The empty configuration takes the original path.
+    fn tiered_scan_order(&self, workspaces: Vec<PathBuf>) -> Vec<PathBuf> {
+        if self.tier_config.tiers.is_empty() {
+            return self.worker_scan_order(workspaces);
+        }
+        let mut groups: Vec<Vec<PathBuf>> = vec![Vec::new(); self.tier_config.tiers.len() + 1];
+        for workspace in workspaces {
+            let index = self
+                .tier_config
+                .tier_index(&workspace)
+                .unwrap_or(self.tier_config.tiers.len());
+            groups[index].push(workspace);
+        }
+        groups
+            .into_iter()
+            .flat_map(|group| self.worker_scan_order(group))
+            .collect()
+    }
+
+    fn capped_tiers(&self) -> HashSet<usize> {
+        if !self
+            .tier_config
+            .tiers
+            .iter()
+            .any(|tier| tier.max_share.is_some())
+        {
+            return HashSet::new();
+        }
+        let claims = match crate::claim::recent_claim_workspaces(&self.tier_claim_root) {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(%error, "tier claim share unavailable; applying ordinary tier order");
+                return HashSet::new();
+            }
+        };
+        if claims.is_empty() {
+            return HashSet::new();
+        }
+        let mut counts = vec![0usize; self.tier_config.tiers.len()];
+        for workspace in &claims {
+            if let Some(index) = self.tier_config.tier_index(workspace) {
+                counts[index] += 1;
+            }
+        }
+        self.tier_config
+            .tiers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tier)| {
+                tier.max_share
+                    .filter(|cap| (counts[index] as f64 / claims.len() as f64) > *cap)
+                    .map(|_| index)
+            })
+            .collect()
+    }
+
     /// Create a bead store for a workspace's explicit backend binding.
     #[allow(dead_code)]
     async fn store_for_workspace(workspace: &Path) -> Result<Arc<dyn BeadStore>, anyhow::Error> {
@@ -1817,8 +1883,12 @@ impl ExploreStrand {
         let eligible_workspace_count = probe_workspaces.len();
         // Rotate before the expensive probes begin so simultaneous roamers
         // spread their first backend opens and ready queries across the fleet.
-        let mut probe_workspaces = self.worker_scan_order(probe_workspaces);
-        let partial_scan = probe_workspaces.len() > EXPLORE_WORKSPACES_PER_EVALUATION;
+        let mut probe_workspaces = self.tiered_scan_order(probe_workspaces);
+        // Tier order is a promise about the whole discovered frontier. Probe
+        // every tiered workspace within the deadline; the legacy bounded
+        // cursor remains byte-for-byte unchanged when tiers are absent.
+        let partial_scan = self.tier_config.tiers.is_empty()
+            && probe_workspaces.len() > EXPLORE_WORKSPACES_PER_EVALUATION;
         if partial_scan {
             let cursor = self.workspace_scan_cursor.fetch_add(
                 EXPLORE_WORKSPACES_PER_EVALUATION as u64,
@@ -1835,6 +1905,7 @@ impl ExploreStrand {
                 "bounded Explore evaluation advanced its workspace cursor"
             );
         }
+        let planned_workspaces = probe_workspaces.clone();
 
         // Store opening, backend validation, inventory probing, and ready
         // queries are independent across workspaces. Bound the fan-out so a
@@ -1877,6 +1948,23 @@ impl ExploreStrand {
                 }
             };
             (completed, timed_out)
+        };
+        let unfinished_tier = if self.tier_config.tiers.is_empty() || !frontier_timed_out {
+            None
+        } else {
+            let completed: HashSet<_> = probe_results
+                .iter()
+                .map(|(workspace, _)| workspace)
+                .collect();
+            planned_workspaces
+                .iter()
+                .filter(|workspace| !completed.contains(workspace))
+                .map(|workspace| {
+                    self.tier_config
+                        .tier_index(workspace)
+                        .unwrap_or(self.tier_config.tiers.len())
+                })
+                .min()
         };
         if frontier_timed_out && partial_scan {
             // A timeout may consume only the first few probes in this slice.
@@ -1932,15 +2020,26 @@ impl ExploreStrand {
         // Sort by frontier health: P0 count desc, ready count desc,
         // oldest bead age desc, path asc
         workspace_health.sort_by(|a, b| {
-            b.p0_count
-                .cmp(&a.p0_count)
-                .then_with(|| b.ready_count.cmp(&a.ready_count))
-                .then_with(|| b.oldest_bead_age_secs.cmp(&a.oldest_bead_age_secs))
+            self.tier_config
+                .tier_index(&a.path)
+                .unwrap_or(self.tier_config.tiers.len())
+                .cmp(
+                    &self
+                        .tier_config
+                        .tier_index(&b.path)
+                        .unwrap_or(self.tier_config.tiers.len()),
+                )
                 .then_with(|| {
-                    a.path
-                        .display()
-                        .to_string()
-                        .cmp(&b.path.display().to_string())
+                    b.p0_count
+                        .cmp(&a.p0_count)
+                        .then_with(|| b.ready_count.cmp(&a.ready_count))
+                        .then_with(|| b.oldest_bead_age_secs.cmp(&a.oldest_bead_age_secs))
+                        .then_with(|| {
+                            a.path
+                                .display()
+                                .to_string()
+                                .cmp(&b.path.display().to_string())
+                        })
                 })
         });
 
@@ -1957,7 +2056,7 @@ impl ExploreStrand {
                 deferred_workspaces.push(health.path);
             }
         }
-        let mut workspaces = self.worker_scan_order(claimable_workspaces);
+        let mut workspaces = self.tiered_scan_order(claimable_workspaces);
         workspaces.extend(deferred_workspaces);
         let total_workspaces = workspaces.len();
 
@@ -2243,6 +2342,71 @@ impl ExploreStrand {
             all_candidates.append(&mut candidates);
         }
 
+        if let Some(first_unfinished) = unfinished_tier {
+            let before = all_candidates.len();
+            all_candidates.retain(|bead| {
+                self.tier_config
+                    .tier_index(&bead.workspace)
+                    .unwrap_or(self.tier_config.tiers.len())
+                    <= first_unfinished
+            });
+            if all_candidates.len() != before {
+                exclusion_reasons
+                    .insert("lower_tiers_skipped:higher_tier_probe_incomplete".to_string());
+            }
+        }
+        let capped_tiers = self.capped_tiers();
+        let has_uncapped_candidate = all_candidates.iter().any(|bead| {
+            !self
+                .tier_config
+                .tier_index(&bead.workspace)
+                .is_some_and(|index| capped_tiers.contains(&index))
+        });
+        if !self.tier_config.tiers.is_empty() {
+            let effective_tier = |bead: &crate::types::Bead| {
+                let index = self
+                    .tier_config
+                    .tier_index(&bead.workspace)
+                    .unwrap_or(self.tier_config.tiers.len());
+                (
+                    has_uncapped_candidate && capped_tiers.contains(&index),
+                    index,
+                )
+            };
+            if let Some(selected) = all_candidates
+                .iter()
+                .min_by_key(|bead| effective_tier(bead))
+            {
+                let selected_tier = self
+                    .tier_config
+                    .tier_name(&selected.workspace)
+                    .unwrap_or("untiered");
+                exclusion_reasons.insert(format!("selected_tier:{selected_tier}"));
+                let selected_index = self
+                    .tier_config
+                    .tier_index(&selected.workspace)
+                    .unwrap_or(self.tier_config.tiers.len());
+                if all_candidates.iter().any(|bead| {
+                    self.tier_config
+                        .tier_index(&bead.workspace)
+                        .unwrap_or(self.tier_config.tiers.len())
+                        > selected_index
+                }) {
+                    exclusion_reasons
+                        .insert("lower_tiers_skipped:higher_tier_claimable".to_string());
+                }
+                if has_uncapped_candidate
+                    && all_candidates.iter().any(|bead| {
+                        self.tier_config
+                            .tier_index(&bead.workspace)
+                            .is_some_and(|index| capped_tiers.contains(&index))
+                    })
+                {
+                    exclusion_reasons.insert("capped_tiers_deferred:share_exceeded".to_string());
+                }
+            }
+        }
+
         // Emit the scan summary once, covering every workspace visited this cycle.
         let duration_ms = scan_start.elapsed().as_millis() as u64;
         let _ = self.telemetry.emit(
@@ -2286,12 +2450,53 @@ impl ExploreStrand {
         // id ASC. Returning the full cross-workspace list lets the outer waterfall
         // skip any race-lost/excluded bead and still pick another, so a single bad
         // bead in one workspace can no longer block the whole fleet (bf-4df1e).
-        all_candidates.sort_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
+        if self.tier_config.tiers.is_empty() {
+            all_candidates.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.as_ref().cmp(b.id.as_ref()))
+            });
+        } else {
+            let workspace_rank: HashMap<_, _> = workspaces
+                .iter()
+                .enumerate()
+                .map(|(index, path)| (path, index))
+                .collect();
+            all_candidates.sort_by(|a, b| {
+                (has_uncapped_candidate
+                    && self
+                        .tier_config
+                        .tier_index(&a.workspace)
+                        .is_some_and(|index| capped_tiers.contains(&index)))
+                .cmp(
+                    &(has_uncapped_candidate
+                        && self
+                            .tier_config
+                            .tier_index(&b.workspace)
+                            .is_some_and(|index| capped_tiers.contains(&index))),
+                )
+                .then_with(|| {
+                    self.tier_config
+                        .tier_index(&a.workspace)
+                        .unwrap_or(self.tier_config.tiers.len())
+                        .cmp(
+                            &self
+                                .tier_config
+                                .tier_index(&b.workspace)
+                                .unwrap_or(self.tier_config.tiers.len()),
+                        )
+                })
+                .then_with(|| {
+                    workspace_rank
+                        .get(&a.workspace)
+                        .cmp(&workspace_rank.get(&b.workspace))
+                })
+                .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| a.created_at.cmp(&b.created_at))
                 .then_with(|| a.id.as_ref().cmp(b.id.as_ref()))
-        });
+            });
+        }
 
         tracing::info!(
             worker = %self.qualified_id,
@@ -2384,6 +2589,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         }
     }
 
@@ -2401,6 +2607,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         }
     }
 
@@ -5560,6 +5767,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5642,6 +5850,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5750,6 +5959,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5814,6 +6024,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5874,6 +6085,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5935,6 +6147,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -5974,6 +6187,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -6025,6 +6239,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -6101,6 +6316,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/home/test");
@@ -6155,6 +6371,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
         let registry_root = tempfile::tempdir().unwrap();
         let strand = ExploreStrand::new(
@@ -6195,6 +6412,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 8,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
         let registry_root = tempfile::tempdir().unwrap();
         let strand = ExploreStrand::new(
@@ -6238,6 +6456,7 @@ mod tests {
                 scan_interval_cycles: 8,
                 max_scan_interval_cycles: 8,
                 stale_claim_ttl: 300,
+                tiers: Vec::new(),
             };
             let temp_dir = tempfile::tempdir().unwrap();
             let registry = crate::registry::Registry::new(temp_dir.path());
@@ -6316,6 +6535,7 @@ mod tests {
                 scan_interval_cycles: 1,
                 max_scan_interval_cycles: 1,
                 stale_claim_ttl: 300,
+                tiers: Vec::new(),
             };
             let temp_dir = tempfile::tempdir().unwrap();
             let registry = crate::registry::Registry::new(temp_dir.path());
@@ -6379,6 +6599,7 @@ mod tests {
                 scan_interval_cycles: 1,
                 max_scan_interval_cycles: 1,
                 stale_claim_ttl: 300,
+                tiers: Vec::new(),
             };
             let temp_dir = tempfile::tempdir().unwrap();
             let registry = crate::registry::Registry::new(temp_dir.path());
@@ -6436,6 +6657,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 1,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/some/other/home");
@@ -6509,6 +6731,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 1,
             stale_claim_ttl: 300,
+            tiers: Vec::new(),
         };
 
         let home = PathBuf::from("/some/other/home");
@@ -6772,6 +6995,7 @@ mod tests {
             scan_interval_cycles: 1,
             max_scan_interval_cycles: 1,
             stale_claim_ttl, // Explicit threshold for this test
+            tiers: Vec::new(),
         };
 
         let telemetry = Telemetry::new("test-worker".to_string());
@@ -6984,6 +7208,183 @@ mod tests {
                 Err(anyhow::anyhow!("unknown workspace"))
             }
         }
+    }
+
+    fn tier_test_bead(id: &str, priority: u8) -> Bead {
+        Bead {
+            id: BeadId::from(id),
+            title: id.to_string(),
+            body: None,
+            priority,
+            status: BeadStatus::Open,
+            assignee: None,
+            labels: Vec::new(),
+            workspace: PathBuf::new(),
+            dependencies: Vec::new(),
+            dependents: Vec::new(),
+            comments: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn tier_test_strand(
+        root: &Path,
+        workspaces: Vec<(PathBuf, Vec<Bead>)>,
+        tiers: Vec<crate::config::ExploreTier>,
+        telemetry: Telemetry,
+    ) -> ExploreStrand {
+        for (workspace, _) in &workspaces {
+            fs::create_dir_all(workspace.join(".beads")).unwrap();
+        }
+        let paths = workspaces.iter().map(|(path, _)| path.clone()).collect();
+        let mut strand = ExploreStrand::new_with_store_factory(
+            paths,
+            root.join("home"),
+            Registry::new(&root.join("registry")),
+            telemetry,
+            "tier-test-worker".to_string(),
+            Arc::new(FrontierRankingFactory::new(workspaces)),
+            300,
+        );
+        strand.tier_config.workspace_root = root.to_path_buf();
+        strand.tier_config.tiers = tiers;
+        strand.tier_claim_root = root.join("state");
+        strand
+    }
+
+    fn tier_test_config(
+        name: &str,
+        path: &Path,
+        max_share: Option<f64>,
+    ) -> crate::config::ExploreTier {
+        crate::config::ExploreTier {
+            name: name.to_string(),
+            workspaces: vec![path.display().to_string()],
+            max_share,
+        }
+    }
+
+    #[tokio::test]
+    async fn tiered_roaming_drains_higher_tiers_before_lower_and_untiered() {
+        let root = tempfile::tempdir().unwrap();
+        let tier1 = root.path().join("tier1");
+        let tier2 = root.path().join("tier2");
+        let filler = root.path().join("filler");
+        let untiered = root.path().join("untiered");
+        let tiers = vec![
+            tier_test_config("tier1", &tier1, None),
+            tier_test_config("tier2", &tier2, None),
+            tier_test_config("filler", &filler, None),
+        ];
+        let workspaces = vec![
+            (tier1.clone(), vec![tier_test_bead("top", 3)]),
+            (
+                tier2.clone(),
+                (0..10)
+                    .map(|i| tier_test_bead(&format!("second-{i}"), 0))
+                    .collect(),
+            ),
+            (filler.clone(), vec![tier_test_bead("filler", 0)]),
+            (untiered.clone(), vec![tier_test_bead("untiered", 0)]),
+        ];
+        let helper = TestHelper::new("tier-test-worker");
+        let strand = tier_test_strand(
+            root.path(),
+            workspaces.clone(),
+            tiers.clone(),
+            helper.telemetry_handle(),
+        );
+        let StrandResult::BeadFound(candidates) =
+            strand.evaluate(&DummyStore, &HashSet::new()).await
+        else {
+            panic!("expected tiered candidates");
+        };
+        assert_eq!(candidates[0].workspace, tier1);
+        assert_eq!(candidates[1].workspace, tier2);
+        assert_eq!(candidates[11].workspace, filler);
+        assert_eq!(candidates[12].workspace, untiered);
+        helper.sync().await;
+        let summaries = helper.events_by_type("explore.scan_summary");
+        assert!(summaries.iter().any(|event| event.data["exclusion_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.contains(&serde_json::json!("selected_tier:tier1")))));
+
+        let mut drained = workspaces.clone();
+        drained[0].1.clear();
+        let strand = tier_test_strand(
+            root.path(),
+            drained,
+            tiers,
+            Telemetry::new("tier-drain".to_string()),
+        );
+        let StrandResult::BeadFound(candidates) =
+            strand.evaluate(&DummyStore, &HashSet::new()).await
+        else {
+            panic!("expected tier-2 candidates after tier 1 drains");
+        };
+        assert_eq!(candidates[0].workspace, tier2);
+
+        // The empty tier list retains the historical global bead ordering.
+        let strand = tier_test_strand(
+            root.path(),
+            workspaces,
+            Vec::new(),
+            Telemetry::new("tier-legacy".to_string()),
+        );
+        let StrandResult::BeadFound(candidates) =
+            strand.evaluate(&DummyStore, &HashSet::new()).await
+        else {
+            panic!("expected legacy candidates");
+        };
+        assert_eq!(candidates[0].priority, 0);
+        assert_ne!(candidates[0].workspace, tier1);
+    }
+
+    #[tokio::test]
+    async fn capped_tier_defers_to_other_work_but_remains_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let tooling = root.path().join("tooling");
+        let income = root.path().join("income");
+        let tiers = vec![
+            tier_test_config("tooling", &tooling, Some(0.25)),
+            tier_test_config("income", &income, None),
+        ];
+        let ledger = root.path().join("state");
+        for _ in 0..26 {
+            crate::claim::record_tier_claim(&ledger, &tooling).unwrap();
+        }
+        for _ in 0..74 {
+            crate::claim::record_tier_claim(&ledger, &income).unwrap();
+        }
+        let both = vec![
+            (tooling.clone(), vec![tier_test_bead("tooling", 0)]),
+            (income.clone(), vec![tier_test_bead("income", 3)]),
+        ];
+        let strand = tier_test_strand(
+            root.path(),
+            both,
+            tiers.clone(),
+            Telemetry::new("tier-cap".to_string()),
+        );
+        let StrandResult::BeadFound(candidates) =
+            strand.evaluate(&DummyStore, &HashSet::new()).await
+        else {
+            panic!("expected candidates");
+        };
+        assert_eq!(candidates[0].workspace, income);
+        let strand = tier_test_strand(
+            root.path(),
+            vec![(tooling.clone(), vec![tier_test_bead("tooling", 0)])],
+            tiers,
+            Telemetry::new("tier-fallback".to_string()),
+        );
+        let StrandResult::BeadFound(candidates) =
+            strand.evaluate(&DummyStore, &HashSet::new()).await
+        else {
+            panic!("expected capped-tier fallback");
+        };
+        assert_eq!(candidates[0].workspace, tooling);
     }
 
     /// Regression for poisoned-frontier, multi-worker herding, and empty-home

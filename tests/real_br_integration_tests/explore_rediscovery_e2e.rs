@@ -228,6 +228,7 @@ fn explore_config(
     ExploreConfig {
         enabled: true,
         workspaces: Vec::new(),
+        tiers: Vec::new(),
         workspace_root: workspace_root.to_path_buf(),
         rediscovery_cycles,
         starvation_threshold_minutes: 1,

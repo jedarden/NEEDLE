@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
 
 use crate::bead_store::BeadStore;
@@ -45,6 +45,74 @@ const CLAIM_ERROR_THRESHOLD: u32 = 3;
 /// budget rather than a claim-attempt count.  The backend is checked before
 /// each mutation whenever it exposes event history.
 const MAX_CLAIM_EVENTS_PER_BEAD: u32 = 100;
+
+/// A small, shared rolling window of accepted fleet claims. The ledger lives
+/// under NEEDLE's state root so all workers on the host see the same share.
+const TIER_CLAIM_WINDOW: usize = 100;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TierClaimRecord {
+    workspace: PathBuf,
+    timestamp: chrono::DateTime<Utc>,
+}
+
+fn with_tier_claim_lock<T>(root: &Path, run: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("cannot create tier claim root {}", root.display()))?;
+    let lock_path = root.join("tier-claims.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open tier claim lock {}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .with_context(|| format!("cannot lock tier claim ledger {}", lock_path.display()))?;
+    let result = run(&root.join("tier-claims.json"));
+    let unlock = FileExt::unlock(&lock);
+    result.and_then(|value| {
+        unlock.context("cannot unlock tier claim ledger")?;
+        Ok(value)
+    })
+}
+
+fn read_tier_claim_records(path: &Path) -> Result<Vec<TierClaimRecord>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("cannot parse tier claim ledger {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => {
+            Err(error).with_context(|| format!("cannot read tier claim ledger {}", path.display()))
+        }
+    }
+}
+
+pub(crate) fn recent_claim_workspaces(root: &Path) -> Result<Vec<PathBuf>> {
+    with_tier_claim_lock(root, |path| {
+        Ok(read_tier_claim_records(path)?
+            .into_iter()
+            .map(|record| record.workspace)
+            .collect())
+    })
+}
+
+pub(crate) fn record_tier_claim(root: &Path, workspace: &Path) -> Result<()> {
+    with_tier_claim_lock(root, |path| {
+        let mut records = read_tier_claim_records(path)?;
+        records.push(TierClaimRecord {
+            workspace: workspace.to_path_buf(),
+            timestamp: Utc::now(),
+        });
+        if records.len() > TIER_CLAIM_WINDOW {
+            records.drain(..records.len() - TIER_CLAIM_WINDOW);
+        }
+        let next = path.with_extension("json.next");
+        std::fs::write(&next, serde_json::to_vec(&records)?)
+            .with_context(|| format!("cannot write tier claim ledger {}", next.display()))?;
+        std::fs::rename(&next, path)
+            .with_context(|| format!("cannot publish tier claim ledger {}", path.display()))
+    })
+}
 
 /// Read a claim status with the bounded timeout used by every verification
 /// stage. Keeping this at the store boundary prevents one caller from
@@ -984,6 +1052,12 @@ impl Claimer {
                         },
                         chrono::Utc::now(),
                     )?;
+                    #[cfg(not(test))]
+                    if let Err(error) =
+                        record_tier_claim(&crate::state_dir::state_root(), &bead.workspace)
+                    {
+                        tracing::warn!(workspace = %bead.workspace.display(), %error, "tier claim ledger could not record accepted claim");
+                    }
                     return Ok(ClaimOutcome::Claimed(bead));
                 }
                 Ok(ClaimResult::RaceLost { .. }) => {
@@ -1410,6 +1484,12 @@ impl Claimer {
                     },
                     chrono::Utc::now(),
                 )?;
+                #[cfg(not(test))]
+                if let Err(error) =
+                    record_tier_claim(&crate::state_dir::state_root(), &bead.workspace)
+                {
+                    tracing::warn!(workspace = %bead.workspace.display(), %error, "tier claim ledger could not record accepted claim");
+                }
                 Ok(ClaimResult::Claimed(bead))
             }
             Ok(ClaimResult::NotClaimable { reason }) => {
