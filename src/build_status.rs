@@ -7,11 +7,12 @@
 //! stop the moment a run Succeeds.
 //!
 //! The authoritative source is the commit-status API on Forgejo. The status
-//! context is `iad-ci/<template>` and is queried for the current tip of
-//! `origin/main`. If Forgejo has not received a status yet, the read-only Argo
-//! Workflows API is used as a fallback; it is matched on
-//! `spec.workflowTemplateRef.name`, which the `needle-ci` template sets on
-//! every run it starts.
+//! context is `ardenone-cluster/<template>` and is queried for the current tip
+//! of `origin/main`. During migration, statuses under the legacy
+//! `iad-ci/<template>` context remain readable. If Forgejo has not received a
+//! status yet, the read-only Argo Workflows API is used as a fallback; it is
+//! matched on `spec.workflowTemplateRef.name`, which the `needle-ci` template
+//! sets on every run it starts.
 //!
 //! | phase               | status     | claim behaviour            |
 //! |---------------------|------------|----------------------------|
@@ -40,8 +41,8 @@ use tokio::process::Command;
 /// Cache TTL applied when no explicit TTL is given.
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 60;
 
-/// Default read-only Argo Workflows endpoint (kubectl proxy on iad-ci).
-pub const DEFAULT_CI_ENDPOINT: &str = "http://traefik-iad-ci:8001";
+/// Default read-only Argo Workflows endpoint (kubectl proxy on ardenone-cluster).
+pub const DEFAULT_CI_ENDPOINT: &str = "http://traefik-ardenone-cluster:8001";
 
 /// Environment variable overriding the Argo Workflows endpoint.
 pub const CI_ENDPOINT_ENV: &str = "NEEDLE_CI_ENDPOINT";
@@ -291,13 +292,13 @@ impl ArgoWorkflowStatusSource {
         }
     }
 
-    /// Fetch the namespace's whole workflow list once.
+    /// Fetch the ci namespace's whole workflow list once.
     ///
     /// Both trait methods read the same list: the API has no per-template
     /// query, so asking twice would double the cost without adding anything.
     async fn fetch_list(&self) -> Result<WorkflowList> {
         let url = format!(
-            "{}/apis/argoproj.io/v1alpha1/namespaces/argo-workflows/workflows",
+            "{}/apis/argoproj.io/v1alpha1/namespaces/ci/workflows",
             self.endpoint.trim_end_matches('/')
         );
         let response = tokio::task::spawn_blocking(move || {
@@ -330,9 +331,11 @@ impl CiStatusSource for ArgoWorkflowStatusSource {
 /// Read-only Forgejo commit-status source.
 ///
 /// Forgejo's status endpoint returns all statuses for one commit. Filtering
-/// by the exact `iad-ci/<template>` context prevents an unrelated check from
-/// opening NEEDLE's circuit. An empty matching result is deliberately `None`,
-/// allowing the production composite source to fall back to Argo.
+/// by the exact `ardenone-cluster/<template>` or legacy `iad-ci/<template>`
+/// context prevents an unrelated check from opening NEEDLE's circuit. The new
+/// context takes precedence during migration. An empty matching result is
+/// deliberately `None`, allowing the production composite source to fall back
+/// to Argo.
 pub struct ForgejoStatusSource {
     base_url: Option<String>,
     token_env: String,
@@ -365,29 +368,27 @@ impl ForgejoStatusSource {
         }
     }
 
-    fn endpoint(&self, workspace: &Path, template: &str, sha: &str) -> Result<String> {
+    fn endpoint(&self, workspace: &Path, sha: &str, context: &str) -> Result<String> {
         let remote = remote_origin(workspace)?;
         let (host, owner, repo) = repository_parts(&remote)?;
         let base = self
             .base_url
             .clone()
             .unwrap_or_else(|| format!("https://{host}"));
-        // The context is a query value; slash must not be interpreted as part
-        // of the endpoint path by proxies that normalize query strings.
         Ok(format!(
-            "{}/api/v1/repos/{owner}/{repo}/commits/{sha}/statuses?context=iad-ci%2F{}",
+            "{}/api/v1/repos/{owner}/{repo}/commits/{sha}/statuses?context={}",
             base.trim_end_matches('/'),
-            template
+            context.replace('/', "%2F")
         ))
     }
 
     async fn fetch(
         &self,
         workspace: &Path,
-        template: &str,
         sha: &str,
+        context: &str,
     ) -> Result<Vec<ForgejoCommitStatus>> {
-        let url = self.endpoint(workspace, template, sha)?;
+        let url = self.endpoint(workspace, sha, context)?;
         let token_env = self.token_env.clone();
         tokio::task::spawn_blocking(move || {
             let mut request = ureq::get(&url).timeout(Duration::from_secs(15));
@@ -423,7 +424,7 @@ struct ForgejoCommitStatus {
     created_at: Option<String>,
 }
 
-fn forgejo_status_run(status: &ForgejoCommitStatus, template: &str, sha: &str) -> CiWorkflowRun {
+fn forgejo_status_run(status: &ForgejoCommitStatus, sha: &str) -> CiWorkflowRun {
     let phase = match status.state.to_ascii_lowercase().as_str() {
         "success" => "Succeeded",
         "failure" | "error" => "Failed",
@@ -437,7 +438,7 @@ fn forgejo_status_run(status: &ForgejoCommitStatus, template: &str, sha: &str) -
         .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
         .map(|stamp| stamp.with_timezone(&Utc));
     CiWorkflowRun {
-        name: format!("iad-ci/{template}"),
+        name: status.context.clone(),
         phase: phase.to_string(),
         created_at,
         message: status.description.clone(),
@@ -445,6 +446,32 @@ fn forgejo_status_run(status: &ForgejoCommitStatus, template: &str, sha: &str) -
         commit_sha: Some(status.sha.clone().unwrap_or_else(|| sha.to_string())),
         source: Some("forgejo".to_string()),
     }
+}
+
+fn newest_status_for_context<'a>(
+    statuses: &'a [ForgejoCommitStatus],
+    context: &str,
+) -> Option<&'a ForgejoCommitStatus> {
+    statuses
+        .iter()
+        .filter(|status| status.context == context)
+        .max_by(|a, b| status_timestamp(a).cmp(status_timestamp(b)))
+}
+
+fn status_timestamp(status: &ForgejoCommitStatus) -> &str {
+    status
+        .updated_at
+        .as_deref()
+        .or(status.created_at.as_deref())
+        .unwrap_or("")
+}
+
+fn preferred_forgejo_status<'a>(
+    statuses: &'a [ForgejoCommitStatus],
+    template: &str,
+) -> Option<&'a ForgejoCommitStatus> {
+    newest_status_for_context(statuses, &format!("ardenone-cluster/{template}"))
+        .or_else(|| newest_status_for_context(statuses, &format!("iad-ci/{template}")))
 }
 
 #[async_trait::async_trait]
@@ -464,26 +491,16 @@ impl CiStatusSource for ForgejoStatusSource {
         let Some(sha) = commit_sha else {
             return Ok(None);
         };
-        let statuses = self.fetch(workspace, template, sha).await?;
-        let context = format!("iad-ci/{template}");
-        let mut matching: Vec<_> = statuses
-            .into_iter()
-            .filter(|status| status.context == context)
-            .collect();
-        matching.sort_by(|a, b| {
-            let stamp = |status: &ForgejoCommitStatus| -> String {
-                status
-                    .updated_at
-                    .as_deref()
-                    .or(status.created_at.as_deref())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            stamp(b).cmp(&stamp(a))
-        });
-        Ok(matching
-            .first()
-            .map(|status| forgejo_status_run(status, template, sha)))
+        let current_context = format!("ardenone-cluster/{template}");
+        let statuses = self.fetch(workspace, sha, &current_context).await?;
+        if let Some(status) = preferred_forgejo_status(&statuses, template) {
+            return Ok(Some(forgejo_status_run(status, sha)));
+        }
+
+        let legacy_context = format!("iad-ci/{template}");
+        let statuses = self.fetch(workspace, sha, &legacy_context).await?;
+        Ok(preferred_forgejo_status(&statuses, template)
+            .map(|status| forgejo_status_run(status, sha)))
     }
 }
 
@@ -1084,25 +1101,68 @@ mod tests {
     fn forgejo_status_context_and_states_map_to_circuit_verdicts() {
         let status: ForgejoCommitStatus = serde_json::from_value(serde_json::json!({
             "status": "failure",
-            "context": "iad-ci/needle-ci",
+            "context": "ardenone-cluster/needle-ci",
             "sha": "abc123",
             "description": "cargo check failed",
             "updated_at": "2026-09-17T12:00:00Z"
         }))
         .unwrap();
-        let run = forgejo_status_run(&status, "needle-ci", "fallback");
+        let run = forgejo_status_run(&status, "fallback");
         assert_eq!(run.status(), BuildStatus::Failing);
         assert_eq!(run.commit_sha.as_deref(), Some("abc123"));
         assert_eq!(run.source.as_deref(), Some("forgejo"));
+        assert_eq!(run.name, "ardenone-cluster/needle-ci");
 
         let success = ForgejoCommitStatus {
             state: "success".to_string(),
             ..status
         };
         assert_eq!(
-            forgejo_status_run(&success, "needle-ci", "fallback").status(),
+            forgejo_status_run(&success, "fallback").status(),
             BuildStatus::Passing
         );
+    }
+
+    #[test]
+    fn new_forgejo_context_precedes_a_newer_legacy_status() {
+        let statuses: Vec<ForgejoCommitStatus> = serde_json::from_value(serde_json::json!([
+            {
+                "status": "failure",
+                "context": "ardenone-cluster/needle-ci",
+                "updated_at": "2026-12-01T12:00:00Z"
+            },
+            {
+                "status": "success",
+                "context": "iad-ci/needle-ci",
+                "updated_at": "2026-12-02T12:00:00Z"
+            }
+        ]))
+        .unwrap();
+
+        let selected = preferred_forgejo_status(&statuses, "needle-ci").unwrap();
+        assert_eq!(selected.context, "ardenone-cluster/needle-ci");
+        assert_eq!(selected.state, "failure");
+    }
+
+    #[test]
+    fn legacy_forgejo_context_is_used_when_new_context_is_absent() {
+        let statuses: Vec<ForgejoCommitStatus> = serde_json::from_value(serde_json::json!([
+            {
+                "status": "success",
+                "context": "other-check",
+                "updated_at": "2026-12-02T12:00:00Z"
+            },
+            {
+                "status": "failure",
+                "context": "iad-ci/needle-ci",
+                "updated_at": "2026-12-01T12:00:00Z"
+            }
+        ]))
+        .unwrap();
+
+        let selected = preferred_forgejo_status(&statuses, "needle-ci").unwrap();
+        assert_eq!(selected.context, "iad-ci/needle-ci");
+        assert_eq!(selected.state, "failure");
     }
 
     #[test]

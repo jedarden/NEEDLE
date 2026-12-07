@@ -815,9 +815,11 @@ strands:
 ### Build circuit breaker
 
 Pluck and Explore read the latest `origin/main` build status before returning
-work from a workspace. A failed Forgejo status in the `iad-ci/<template>`
-context opens that workspace's circuit; while open, only repair-labelled beads
-are claimable. The default is enabled and allows `fix-build` beads:
+work from a workspace. A failed Forgejo status in the
+`ardenone-cluster/<template>` context opens that workspace's circuit. Legacy
+`iad-ci/<template>` statuses remain readable during migration. While the
+circuit is open, only repair-labelled beads are claimable. The default is
+enabled and allows `fix-build` beads:
 
 ```yaml
 strands:

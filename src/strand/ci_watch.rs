@@ -10,7 +10,8 @@
 //! never touches any bead.
 //!
 //! **Verdict source.** needle-ci publishes its failure summary as a Forgejo
-//! commit status (context `iad-ci/<template>`, description
+//! commit status (context `ardenone-cluster/<template>`, with transitional
+//! reads of `iad-ci/<template>`, description
 //! `needle-ci Failed: <step>: <N> failed: <test ids>`). The strand reads the
 //! status attached to the newest recently verdicted `origin/main` revision.
 //! Looking behind an unverdicted tip matters because main can advance while a
@@ -202,7 +203,7 @@ pub struct CiVerdict {
     /// differ only by `status_key` are two observations (for example a
     /// re-run), while an unchanged key is the same observation again.
     pub status_key: String,
-    /// Workflow name as published (for example `iad-ci/needle-ci`).
+    /// Workflow name as published (for example `ardenone-cluster/needle-ci`).
     pub workflow: String,
     /// Parsed failure summary.
     pub summary: FailureSummary,
@@ -964,7 +965,7 @@ mod tests {
     #[test]
     fn verdict_from_forgejo_run_parses_description() {
         let run = run(
-            "iad-ci/needle-ci",
+            "ardenone-cluster/needle-ci",
             "Failed",
             Some("needle-ci Failed: verify: 1 failed: tests::alpha"),
             Some("forgejo"),
@@ -995,14 +996,19 @@ mod tests {
 
     #[test]
     fn pending_run_is_not_a_verdict() {
-        let run = run("iad-ci/needle-ci", "Running", None, Some("forgejo"));
+        let run = run(
+            "ardenone-cluster/needle-ci",
+            "Running",
+            None,
+            Some("forgejo"),
+        );
         assert!(CiVerdict::from_run("deadbeef", &run).is_none());
     }
 
     #[test]
     fn green_run_is_a_non_red_verdict() {
         let run = run(
-            "iad-ci/needle-ci",
+            "ardenone-cluster/needle-ci",
             "Succeeded",
             Some("needle-ci Succeeded"),
             Some("forgejo"),
@@ -1014,7 +1020,12 @@ mod tests {
 
     #[test]
     fn rerun_status_key_differs() {
-        let first = run("iad-ci/needle-ci", "Failed", Some("a"), Some("forgejo"));
+        let first = run(
+            "ardenone-cluster/needle-ci",
+            "Failed",
+            Some("a"),
+            Some("forgejo"),
+        );
         let mut second = first.clone();
         second.created_at = Some(Utc::now() + chrono::Duration::seconds(60));
         let key_a = CiVerdict::from_run("r", &first).unwrap().status_key;

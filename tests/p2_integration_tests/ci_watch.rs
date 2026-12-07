@@ -280,7 +280,7 @@ impl FakeForgejo {
             revision.to_string(),
             vec![serde_json::json!({
                 "status": state,
-                "context": "iad-ci/needle-ci",
+                "context": "ardenone-cluster/needle-ci",
                 "sha": revision,
                 "description": description,
                 "created_at": "2026-09-27T12:00:00Z",
@@ -506,6 +506,9 @@ async fn fake_forgejo_reds_dedupe_by_fingerprint_and_green_takes_no_action() {
         .body
         .contains("Failing tests: tests::alpha, tests::beta"));
     assert!(first.1.body.contains("Parent revision status: green"));
-    assert!(first.1.body.contains("Workflow: iad-ci/needle-ci"));
+    assert!(first
+        .1
+        .body
+        .contains("Workflow: ardenone-cluster/needle-ci"));
     assert!(first.1.notes.contains("still red at"));
 }
