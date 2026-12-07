@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Wrapper drift check: is the deployed cargo wrapper still the tracked copy?
 #
-# The deployed ~/.local/bin/cargo and ~/.local/bin/cargo-remote live outside
+# The deployed ~/.local/bin/{cargo,cargo-remote,node-remote,npm,rust-ci-gate}
+# (the remote test clients; node-remote, npm and rust-ci-gate tracked since
+# needle-3d9c7a2a, 2026-12-07) live outside
 # any package manager and are writable by every agent on the host; the
 # 2026-08-12 codinghome clobber of cargo-remote went unnoticed for five
 # weeks precisely because nothing compared the deployed bytes against the
@@ -39,7 +41,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 TRACKED_DIR="fleet/lab/bin"
 INSTALL_DIR="$HOME/.local/bin"
-WRAPPERS=(cargo cargo-remote)
+# Keep in step with install_cargo_wrappers in ../apply-lab-fleet.sh.
+WRAPPERS=(cargo cargo-remote node-remote npm rust-ci-gate)
 BEAD_ROUTE_CONF="$HOME/.config/bead-route"
 BEAD_ROUTE_MARKER="bead-route-router-marker"
 FETCH_OK=0

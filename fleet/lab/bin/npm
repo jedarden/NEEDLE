@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# PATH shim: routes `npm test` / `npm run test` to node-remote so the fleet's
+# largest uncapped RAM consumer (vitest, which sizes its worker pool to every
+# host core) runs capped. node-remote used to run it in an iad-ci pod; since
+# iad-ci's retirement (needle-3d9c7a2a, 2026-12-07) it runs locally in a
+# cgroup-limited scope with vitest worker caps, because the ardenone-cluster
+# ci lane has no on-demand node-verify route yet.
+#
+# Tracked in NEEDLE fleet/lab/bin; deployed to ~/.local/bin/npm by
+# fleet/lab/apply-lab-fleet.sh and watched by wrapper-drift.timer.
+#
+# Every other npm invocation execs the real npm untouched — install, publish,
+# run <anything-else>. Deliberately narrow: the goal is to move test runs off
+# the box, not to wrap the package manager.
+#
+# Escape hatch: NPM_NO_REMOTE=1 npm test  -> always run locally.
+set -euo pipefail
+
+# Resolve the real npm: first match on PATH that is not this shim.
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_NPM=""
+IFS=':' read -r -a _path_dirs <<< "$PATH"
+for d in "${_path_dirs[@]}"; do
+    [[ -z "$d" ]] && continue
+    [[ "$(cd "$d" 2>/dev/null && pwd)" == "$SELF_DIR" ]] && continue
+    if [[ -x "$d/npm" ]]; then REAL_NPM="$d/npm"; break; fi
+done
+[[ -z "$REAL_NPM" ]] && { echo "npm-shim: real npm not found on PATH" >&2; exit 127; }
+
+# Only these forms are test runs. `run test:e2e` and friends pass through —
+# they may need browsers or a live service and are not capped here.
+is_test_invocation() {
+    case "${1:-}" in
+        test|t|tst) return 0 ;;
+        run|run-script)
+            case "${2:-}" in
+                test) return 0 ;;
+            esac
+            return 1 ;;
+    esac
+    return 1
+}
+
+if [[ -n "${NPM_NO_REMOTE:-}" ]] || ! is_test_invocation "${1:-}" "${2:-}"; then
+    exec "$REAL_NPM" "$@"
+fi
+
+command -v node-remote >/dev/null 2>&1 || exec "$REAL_NPM" "$@"
+
+# Strip the subcommand; forward only the user's extra args to the test command.
+if [[ "${1}" == "run" || "${1}" == "run-script" ]]; then shift 2; else shift 1; fi
+# npm passes script args after a literal `--`; node-remote appends them directly.
+[[ "${1:-}" == "--" ]] && shift
+
+NODE_REMOTE_TEST_CMD="npm test" exec node-remote "$@"

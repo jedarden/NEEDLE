@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# node-remote: run a Node/vitest test command under the cgroup limits used for
+# fallback runs. Sibling of cargo-remote; the npm PATH shim (bin/npm) routes
+# `npm test` here.
+#
+# Local only since 2026-12-07 (needle-3d9c7a2a, Spot-exit move-list row 30).
+# This used to submit the node-verify WorkflowTemplate to iad-ci with
+# ~/.kube/iad-ci.kubeconfig. iad-ci is retired, and the ardenone-cluster `ci`
+# lane has no on-demand node-verify route: its /ci-run Sensor trigger
+# (declarative-config k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml,
+# `rust-run`) admits only template=rust-verify, and node-verify there is
+# push-triggered for listed repos only. A node-run route was requested on
+# declarat-33d4f455. Until it exists every run is local, capped so a runaway
+# vitest cannot wedge the box. The exit status is the test command's own.
+#
+# Tracked in NEEDLE fleet/lab/bin; deployed to ~/.local/bin/node-remote by
+# fleet/lab/apply-lab-fleet.sh (--install-cargo-wrapper on lab,
+# --wrappers-only on codinghome) and watched by wrapper-drift.timer.
+#
+# Usage: node-remote [test-args...]
+#   Env:
+#     NODE_REMOTE_TEST_CMD  test command (default "npm test")
+#     NODE_REMOTE_LOCAL_CMD command actually run (default NODE_REMOTE_TEST_CMD)
+#     NODE_REMOTE_MAX_WORKERS vitest worker cap (default 3)
+set -euo pipefail
+
+TEST_CMD="${NODE_REMOTE_TEST_CMD:-npm test}"
+LOCAL_CMD="${NODE_REMOTE_LOCAL_CMD:-$TEST_CMD}"
+MAX_WORKERS="${NODE_REMOTE_MAX_WORKERS:-3}"
+
+# Slice the caller is already contained in, e.g. needle.slice for a fleet
+# worker, app.slice for an interactive shell. Falls back to app.slice.
+current_slice() {
+    local line c
+    line=$(grep '^0::' /proc/self/cgroup 2>/dev/null)
+    # Only a slice under the USER manager is a legal --slice for a --user scope.
+    # A caller outside user@<uid>.service (a system service, a container) would
+    # otherwise yield e.g. system.slice and make systemd-run fail outright.
+    case "$line" in
+        *user@*) ;;
+        *) printf 'app.slice'; return ;;
+    esac
+    c=$(printf '%s' "$line" | awk -F/ '{for (i=NF; i>0; i--) if ($i ~ /\.slice$/) {print $i; exit}}')
+    printf '%s' "${c:-app.slice}"
+}
+
+# vitest sizes its pool from the HOST core count unless told otherwise, so the
+# env caps matter as much as the cgroup limits.
+local_limited() {
+    echo "[node-remote] running locally (CPUQuota=200%, MemoryMax=6G, workers=$MAX_WORKERS); no remote node lane since iad-ci's retirement" >&2
+    local -a capped_env=(
+        # Without this the local `npm test` re-enters the PATH shim, which
+        # calls back here — an infinite loop, not a local run.
+        "NPM_NO_REMOTE=1"
+        "CI=true"
+        "VITEST_MAX_THREADS=$MAX_WORKERS"
+        "VITEST_MAX_FORKS=$MAX_WORKERS"
+        "NODE_OPTIONS=--max-old-space-size=4096"
+    )
+    # systemd-run --user needs a session bus; NEEDLE workers have one, a bare
+    # non-login shell may not. Degrade to env caps alone rather than failing.
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
+        # --slice is load-bearing. `systemd-run --scope --user` with no --slice
+        # puts the scope under app.slice REGARDLESS of the caller's cgroup
+        # (verified 2026-08-24), so a NEEDLE worker contained in needle.slice
+        # would silently escape its fleet memory/CPU ceiling for exactly the
+        # heavy work the ceiling exists to bound. Inherit the caller's slice.
+        exec systemd-run --scope --user --slice="$(current_slice)" \
+            -p CPUQuota=200% -p MemoryMax=6G -p MemorySwapMax=0 -q -- \
+            env "${capped_env[@]}" bash -c "$LOCAL_CMD \"\$@\"" -- "$@"
+    fi
+    echo "[node-remote] no user systemd session — applying env caps only" >&2
+    exec env "${capped_env[@]}" bash -c "$LOCAL_CMD \"\$@\"" -- "$@"
+}
+
+local_limited "$@"

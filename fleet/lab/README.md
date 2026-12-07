@@ -22,7 +22,8 @@ what it deliberately never touches (credentials, systemd-managed drop-ins).
 | `../../scripts/{commit-checkpoint,checkpoint-publish}.sh` | `~/.local/lib/needle-checkpoint/` |
 | `checkpoint-publication-{service,timer}.conf` | drop-ins for existing checkpoint publication units |
 | `bin/cargo` | `~/.local/bin/cargo` (opt-in: `--install-cargo-wrapper`) |
-| `bin/cargo-remote` | `~/.local/bin/cargo-remote` (same flag; hardening below) |
+| `bin/cargo-remote` | `~/.local/bin/cargo-remote` (same flag; hardening and ci lane below) |
+| `bin/node-remote`, `bin/npm`, `bin/rust-ci-gate` | `~/.local/bin/` (same flag; see "Remote test clients") |
 | `wrapper-drift.{service,timer}` | `~/.config/systemd/user/` + timer enabled (same flag) |
 | `bin/bead` + `bead-routes.json` | `~/.local/bin/bead` + `~/.config/bead-route/routes.json` via `bin/install-bead-router.sh` (opt-in: `--install-bead-router`; see "bead-route") |
 
@@ -87,6 +88,35 @@ itself drift. Install: `apply-lab-fleet.sh --install-cargo-wrapper` on the
 lab; on codinghome use `--wrappers-only`, which does only the wrapper +
 drift-watch half — the fleet convergence above must never run there, since
 this manifest is lab-specific.
+
+## Remote test clients: ardenone-cluster ci lane (needle-3d9c7a2a, 2026-12-07)
+
+iad-ci is retired (Spot-exit move-list row 30). Nothing here uses a
+kubeconfig any more.
+
+- `bin/cargo-remote` POSTs `{"template":"rust-verify","run-id","repo",
+  "revision","test-args"}` to `https://webhooks-ardenone-cluster.ardenone.com/ci-run`
+  with the bearer from `~/.config/ci-run/webhook-token` (mode 600; OpenBao
+  openbao-v2 `secret/ardenone-cluster/argo-events/forgejo-webhook`, property
+  `webhook-secret`; materialize by pipe, never print it). It follows Workflow
+  `ci-run-<run-id>` in namespace `ci` through the read-only proxy
+  `http://traefik-ardenone-cluster:8001`. Exit 0 = pass, 1 = the verify
+  reported `Result: fail`, 75 = infrastructure failure after the verify step
+  started (never a pass). Everything that prevents a remote run (dirty tree,
+  non-Forgejo origin, push failure, missing token, proxy unreachable, non-2xx
+  POST, no Workflow within 120s, verify not started within 900s, clone
+  failure) runs locally under the cgroup limits instead and says so on stderr.
+- **Private repos:** the lane clones as `ci-reader`, which reads public repos
+  plus the list in declarative-config `nixos/chi1/forgejo-ci-reader.nix`.
+  The client does not mirror that list. It detects the template's
+  `FAILED: clone` marker and runs locally, so a clone denial is never a test
+  failure.
+- `bin/node-remote` runs locally (capped) because the lane has no on-demand
+  node-verify route; `bin/npm` routes `npm test` to it.
+- `bin/rust-ci-gate` is deprecated (no callers) and delegates to
+  cargo-remote with the local fallback disabled.
+- A host that cannot reach the proxy (tailnet ACL) or lacks the token file
+  always runs locally.
 
 ## bead-route: one authoritative bead store per shared repo (needle-fdc34782)
 

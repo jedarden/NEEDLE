@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# rust-ci-gate — run the remote Rust verify for the workspace's HEAD and write
+# .needle/ci-results.md (test output on failure, a brief confirmation on pass).
+#
+# DEPRECATED (2026-12-07, needle-3d9c7a2a). No caller was found: no
+# .needle.yaml, NEEDLE source, fleet config or ~/.config file names it. It is
+# kept, retargeted, so an old gate command does not silently break.
+#
+# It used to submit the `rust-ci` WorkflowTemplate to iad-ci with
+# ~/.kube/iad-ci.kubeconfig. iad-ci is retired. It now delegates to
+# cargo-remote, which uses the ardenone-cluster `ci` lane (POST /ci-run,
+# template rust-verify: fmt, check, clippy, test), with the local fallback
+# disabled: a gate must report the lane's verdict, never a local run.
+#
+# Exit codes: 0 PASSED, 1 FAILED (verify reported Result: fail),
+#             75 INFRA (the lane could not produce a verdict: dirty tree,
+#                no Forgejo origin, push/submit failure, not scheduled,
+#                clone denied, deadline, lost pod). INFRA is never a pass.
+#
+# Tracked in NEEDLE fleet/lab/bin; deployed to ~/.local/bin/rust-ci-gate by
+# fleet/lab/apply-lab-fleet.sh and watched by wrapper-drift.timer.
+set -uo pipefail
+
+RESULTS_FILE=".needle/ci-results.md"
+CARGO_REMOTE="${CARGO_REMOTE:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/cargo-remote}"
+[[ -x "$CARGO_REMOTE" ]] || CARGO_REMOTE="$HOME/.local/bin/cargo-remote"
+
+REPO=$(git remote get-url origin 2>/dev/null) || {
+  echo "ERROR: no git remote found in $(pwd)" >&2
+  exit 1
+}
+REVISION=$(git rev-parse HEAD 2>/dev/null) || {
+  echo "ERROR: cannot resolve HEAD in $(pwd)" >&2
+  exit 1
+}
+# Never write a credential embedded in the remote URL into the results file.
+REPO=$(printf '%s' "$REPO" | sed -E 's#(https?://)[^/@]+@#\1#')
+
+echo "rust-ci-gate: testing $REPO @ $REVISION via cargo-remote (ardenone-cluster ci lane)" >&2
+
+OUT=$(mktemp "${TMPDIR:-/tmp}/rust-ci-gate.XXXXXX")
+trap 'rm -f "$OUT"' EXIT
+CARGO_REMOTE_LOCAL_FALLBACK=0 "$CARGO_REMOTE" test 2>&1 | tee "$OUT" >&2
+rc=${PIPESTATUS[0]}
+WORKFLOW_NAME=$(grep -m1 -oE 'ci-run-[a-z0-9-]+' "$OUT" || true)
+NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+CI_OUTPUT=$(cat "$OUT")
+if [ ${#CI_OUTPUT} -gt 8000 ]; then
+  CI_OUTPUT="${CI_OUTPUT:0:4000}
+... [truncated: ${#CI_OUTPUT} bytes total] ...
+${CI_OUTPUT: -4000}"
+fi
+
+mkdir -p "$(dirname "$RESULTS_FILE")"
+case "$rc" in
+  0)
+    cat > "$RESULTS_FILE" <<OUT
+## CI Results: PASSED
+
+**Repo:** $REPO
+**Revision:** $REVISION
+**Workflow:** ${WORKFLOW_NAME:-unknown} (namespace ci, ardenone-cluster)
+**Completed:** $NOW
+
+All checks passed: cargo fmt, cargo check, cargo clippy, cargo test.
+OUT
+    echo "rust-ci-gate: PASSED" >&2
+    exit 0
+    ;;
+  1)
+    cat > "$RESULTS_FILE" <<OUT
+## CI Results: FAILED
+
+**Repo:** $REPO
+**Revision:** $REVISION
+**Workflow:** ${WORKFLOW_NAME:-unknown} (namespace ci, ardenone-cluster)
+**Completed:** $NOW
+
+\`\`\`
+$CI_OUTPUT
+\`\`\`
+OUT
+    echo "rust-ci-gate: FAILED" >&2
+    exit 1
+    ;;
+  *)
+    cat > "$RESULTS_FILE" <<OUT
+## CI Results: INFRASTRUCTURE FAILURE (not a test result)
+
+**Repo:** $REPO
+**Revision:** $REVISION
+**Workflow:** ${WORKFLOW_NAME:-none}
+**Completed:** $NOW
+**cargo-remote exit:** $rc
+
+\`\`\`
+$CI_OUTPUT
+\`\`\`
+OUT
+    echo "rust-ci-gate: INFRA (cargo-remote exit $rc)" >&2
+    exit 75
+    ;;
+esac

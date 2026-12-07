@@ -13,8 +13,9 @@
 # 2026-09-09 right-size retired 12+ instances of the old 15-unit fleet, and a
 # disabled unit can still be started by hand or by a stale tool loop — mask
 # makes retired instances unstartable. With --install-cargo-wrapper, also
-# installs bin/cargo and bin/cargo-remote -> ~/.local/bin/ (shared wrappers;
-# opt-in because the operator and non-fleet agents use them too) and
+# installs bin/cargo, bin/cargo-remote, bin/node-remote, bin/npm and
+# bin/rust-ci-gate -> ~/.local/bin/ (shared test-offload clients; opt-in
+# because the operator and non-fleet agents use them too) and
 # enables the wrapper-drift timer (fleet/lab/wrapper-drift.{service,timer}),
 # which fails whenever a deployed wrapper stops matching the tracked copy —
 # the 2026-08-12 codinghome cargo-remote clobber hid for five weeks because
@@ -71,8 +72,12 @@ run() {
     fi
 }
 
+# The remote test clients (needle-3d9c7a2a): cargo/cargo-remote offload to the
+# ardenone-cluster ci lane; node-remote/npm run capped locally; rust-ci-gate is
+# deprecated but retargeted. Keep in step with WRAPPERS in
+# bin/check-wrapper-drift.sh.
 install_cargo_wrappers() {
-    for wrapper in cargo cargo-remote; do
+    for wrapper in cargo cargo-remote node-remote npm rust-ci-gate; do
         if ! cmp -s "$SRC_DIR/bin/$wrapper" "$HOME/.local/bin/$wrapper" 2>/dev/null; then
             echo "- installing ~/.local/bin/$wrapper (backing up previous)"
             if [[ "$DRY_RUN" != 1 ]]; then

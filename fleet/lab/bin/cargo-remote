@@ -1,12 +1,60 @@
 #!/usr/bin/env bash
-# Submit cargo test to iad-ci cluster via rust-verify WorkflowTemplate.
-# Falls back to local (CPU-limited) on any submission failure.
+# cargo-remote: run `cargo test` for a clean, pushed tree on the
+# ardenone-cluster Argo `ci` lane (WorkflowTemplate rust-verify: fmt, check,
+# clippy, test). Falls back to a local cgroup-limited run whenever the lane
+# cannot take the run. bin/cargo delegates `cargo test` here.
 #
 # Tracked copy of the wrapper deployed at ~/.local/bin/cargo-remote on lab
-# and codinghome (bin/cargo above delegates `cargo test` here). Deployed
-# copies were untracked until 2026-09-24 (claudego-dd2fa6f4) — the
-# 2026-08-12 codinghome clobber of this file went unnoticed for five weeks.
-# Hardening carried below:
+# and codinghome. Deployed copies were untracked until 2026-09-24
+# (claudego-dd2fa6f4) — the 2026-08-12 codinghome clobber of this file went
+# unnoticed for five weeks. Deploy with:
+#   lab:        fleet/lab/apply-lab-fleet.sh --install-cargo-wrapper
+#   codinghome: fleet/lab/apply-lab-fleet.sh --wrappers-only
+# Drift is watched by wrapper-drift.timer (fleet/lab/).
+#
+# Destination (needle-3d9c7a2a, Spot-exit move-list row 30, 2026-12-07). The
+# client no longer uses iad-ci or any kubeconfig. iad-ci is retired.
+#   submit: POST $CI_RUN_URL with "Authorization: Bearer <token>" and
+#           {"template":"rust-verify","run-id","repo","revision","test-args"}.
+#           The token is read from $CI_RUN_TOKEN_FILE (mode 600; OpenBao
+#           openbao-v2 secret/ardenone-cluster/argo-events/forgejo-webhook,
+#           property webhook-secret) into a private header file. It never
+#           appears in argv. The Sensor trigger is `rust-run` in
+#           declarative-config k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml.
+#   follow: Workflow ci-run-<run-id> in namespace `ci`, read through the
+#           credential-free read-only proxy $CI_RUN_KUBE_SERVER.
+#
+# Outcome contract. Exit codes:
+#   0      the remote rust-verify run succeeded
+#   1      the remote run completed and reported "Result: fail" (fmt, check,
+#          clippy or test failed); the verify output was printed
+#   75     infrastructure failure after the remote verify step had started
+#          (deadline, OOM, lost pod, proxy lost, unreadable result). This is
+#          never a pass. It also covers any fallback case when
+#          CARGO_REMOTE_LOCAL_FALLBACK=0
+#   other  the local fallback's own cargo exit status (exec'd, so exact)
+# Local fallback (cgroup-limited, exact cargo exit status) happens when:
+#   dirty tree, no origin, origin not on git.ardenone.com, failed push,
+#   missing token file, proxy unreachable, webhook POST non-2xx or failed,
+#   workflow not visible within CARGO_REMOTE_APPEAR_TIMEOUT, verify step not
+#   started within CARGO_REMOTE_START_TIMEOUT (lane queue or scheduling),
+#   workflow failed before the verify step ran, or the clone failed.
+#
+# Private repos. The lane clones as Forgejo user ci-reader, which can read
+# public repos plus the private repos listed in declarative-config
+# nixos/chi1/forgejo-ci-reader.nix. The client does not keep a copy of that
+# list: Forgejo answers anonymous API calls with 403 for every repo, so
+# visibility cannot be checked before submitting. Instead the client submits,
+# and when the verify log carries the template's "FAILED: clone" marker it
+# reports the clone failure on stderr and runs locally. A clone failure is
+# never reported as a test failure.
+#
+# Messages go to stderr. The verify step's output goes to stdout. The vendored
+# rust-verify template buffers its output and prints it when the step ends,
+# so the stream is quiet until then; a heartbeat line goes to stderr every
+# minute.
+#
+# Hardening carried from the iad-ci client:
 #   - `--slice="$(current_slice)"` (2026-08-24): without it `systemd-run
 #     --scope --user` places the scope in app.slice regardless of the
 #     caller's cgroup, so a NEEDLE worker contained in needle.slice escapes
@@ -15,18 +63,32 @@
 #     reaps any hung fallback scope after 4h instead of never — the
 #     2026-09-03 lab CPU saturation was five cargo-test binaries in
 #     unbounded fallback scopes for 14-24 days.
-# The lab's deployed copy had neither hardening until 2026-09-24. Deploy
-# with: fleet/lab/apply-lab-fleet.sh --install-cargo-wrapper. Drift is
-# watched by wrapper-drift.timer (this directory).
-#!/usr/bin/env bash
-# Submit cargo test to iad-ci cluster via rust-verify WorkflowTemplate.
-# Falls back to local (CPU-limited) on any submission failure.
-set -euo pipefail
+set -uo pipefail
 
 REAL_CARGO="$HOME/.cargo/bin/cargo"
-KUBECONFIG_PATH="${KUBECONFIG:-$HOME/.kube/iad-ci.kubeconfig}"
-KCT="kubectl --kubeconfig=$KUBECONFIG_PATH"
 TEMPLATE="rust-verify"
+CI_RUN_URL="${CI_RUN_URL:-https://webhooks-ardenone-cluster.ardenone.com/ci-run}"
+CI_RUN_TOKEN_FILE="${CI_RUN_TOKEN_FILE:-$HOME/.config/ci-run/webhook-token}"
+CI_RUN_KUBE_SERVER="${CI_RUN_KUBE_SERVER:-http://traefik-ardenone-cluster:8001}"
+CI_RUN_NAMESPACE="ci"
+APPEAR_TIMEOUT="${CARGO_REMOTE_APPEAR_TIMEOUT:-120}"
+# The heavy lane holds 2 runs (ConfigMap ci-lanes); a longer wait goes to the
+# developer's own box (declarative-config docs/spot-exit/ci-skeleton.md, rule 3).
+START_TIMEOUT="${CARGO_REMOTE_START_TIMEOUT:-900}"
+# Workflow activeDeadlineSeconds is 3600; allow a margin for reporting.
+RUN_TIMEOUT="${CARGO_REMOTE_RUN_TIMEOUT:-3900}"
+LOCAL_FALLBACK="${CARGO_REMOTE_LOCAL_FALLBACK:-1}"
+EX_INFRA=75
+
+log() { printf '[cargo-remote] %s\n' "$*" >&2; }
+
+TMPD=""
+LOGS_PID=""
+cleanup() {
+    [[ -n "$LOGS_PID" ]] && kill "$LOGS_PID" 2>/dev/null
+    [[ -n "$TMPD" ]] && rm -rf "$TMPD"
+}
+trap cleanup EXIT
 
 # Slice the caller is already contained in, e.g. needle.slice for a fleet
 # worker, app.slice for an interactive shell. Falls back to app.slice.
@@ -44,8 +106,17 @@ current_slice() {
     printf '%s' "${c:-app.slice}"
 }
 
+# local_limited <reason> <cargo args...>: never returns.
 local_limited() {
-    echo "[cargo-remote] falling back to local (CPUQuota=200%, MemoryMax=6G)"
+    local reason="$1"; shift
+    log "$reason"
+    if [[ "$LOCAL_FALLBACK" != 1 ]]; then
+        log "local fallback disabled (CARGO_REMOTE_LOCAL_FALLBACK=$LOCAL_FALLBACK); exiting $EX_INFRA"
+        exit "$EX_INFRA"
+    fi
+    log "falling back to local (CPUQuota=200%, MemoryMax=6G)"
+    cleanup
+    trap - EXIT
     # --slice is load-bearing: without it `systemd-run --scope --user` places the
     # scope under app.slice regardless of the caller's cgroup (verified
     # 2026-08-24), so a NEEDLE worker contained in needle.slice escapes its
@@ -60,76 +131,235 @@ local_limited() {
         "$REAL_CARGO" "$@"
 }
 
-# Require a git repo with a remote
-REPO=$(git remote get-url origin 2>/dev/null) || { echo "[cargo-remote] no git remote"; local_limited "$@"; }
+# infra_fail <reason>: the remote verify step started but produced no verdict.
+infra_fail() {
+    log "INFRASTRUCTURE FAILURE (not a test result): $*"
+    [[ -n "${WF_NAME:-}" ]] && log "inspect: kubectl --server=$CI_RUN_KUBE_SERVER get workflow $WF_NAME -n $CI_RUN_NAMESPACE"
+    exit "$EX_INFRA"
+}
+
+# --kubeconfig=/dev/null: never send a credential from the caller's own
+# kubeconfig context to the proxy.
+kro() {
+    kubectl --kubeconfig=/dev/null --server="$CI_RUN_KUBE_SERVER" \
+        --request-timeout=20s "$@"
+}
+kro_stream() {
+    kubectl --kubeconfig=/dev/null --server="$CI_RUN_KUBE_SERVER" "$@"
+}
+
+# Origin URL -> https://git.ardenone.com/<owner>/<repo>.git, or fail. Drops
+# any userinfo so a credential embedded in the remote is never sent.
+normalize_repo() {
+    local u="$1" path
+    case "$u" in
+        https://*git.ardenone.com/*)
+            path="${u#https://}"; path="${path#*@}"
+            [[ "$path" == git.ardenone.com/* ]] || return 1
+            path="${path#git.ardenone.com/}" ;;
+        git@git.ardenone.com:*) path="${u#git@git.ardenone.com:}" ;;
+        ssh://*git.ardenone.com*/*)
+            path="${u#ssh://}"; path="${path#*@}"; path="${path#git.ardenone.com}"
+            path="${path#:*/}"; path="${path#/}" ;;
+        *) return 1 ;;
+    esac
+    path="${path%/}"; path="${path%.git}"
+    [[ "$path" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 1
+    printf 'https://git.ardenone.com/%s.git' "$path"
+}
+
+# ---- preconditions: anything failing here runs locally -------------------
+
+ORIGIN=$(git remote get-url origin 2>/dev/null) || local_limited "no git remote" "$@"
 
 # Uncommitted changes can't be cloned — fall back
 if ! git diff --quiet HEAD 2>/dev/null; then
-    echo "[cargo-remote] uncommitted changes detected — running locally"
-    local_limited "$@"
+    local_limited "uncommitted changes detected — running locally" "$@"
 fi
+
+REPO=$(normalize_repo "$ORIGIN") || \
+    local_limited "origin is not a git.ardenone.com repo; the ci lane clones only from Forgejo" "$@"
+
+for tool in curl jq kubectl; do
+    command -v "$tool" >/dev/null 2>&1 || local_limited "$tool not found" "$@"
+done
+
+[[ -r "$CI_RUN_TOKEN_FILE" && -s "$CI_RUN_TOKEN_FILE" ]] || \
+    local_limited "webhook token file $CI_RUN_TOKEN_FILE missing or empty" "$@"
+
+# Can this host follow a run at all? Submitting a run it cannot follow would
+# spend lane capacity for a verdict nobody reads.
+kro get workflows.argoproj.io -n "$CI_RUN_NAMESPACE" -o name >/dev/null 2>&1 || \
+    local_limited "read-only proxy $CI_RUN_KUBE_SERVER unreachable or refusing" "$@"
 
 REVISION=$(git rev-parse HEAD)
 # TEST_ARGS = everything after the subcommand (e.g. "test -- --nocapture")
 TEST_ARGS="${*:2}"
 
-echo "[cargo-remote] pushing $REVISION..."
-git push origin HEAD --quiet 2>&1 || { echo "[cargo-remote] push failed"; local_limited "$@"; }
+log "pushing $REVISION..."
+git push origin HEAD --quiet >&2 2>&1 || local_limited "push failed" "$@"
 
-echo "[cargo-remote] submitting $TEMPLATE (repo=${REPO} rev=${REVISION:0:8} args='${TEST_ARGS}')..."
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/cargo-remote.XXXXXX") || local_limited "mktemp failed" "$@"
+chmod 700 "$TMPD"
 
-WF_OUT=$($KCT create -n argo-workflows -o name -f - 2>&1 <<EOF
-apiVersion: argoproj.io/v1alpha1
-kind: Workflow
-metadata:
-  generateName: cargo-remote-
-  namespace: argo-workflows
-spec:
-  workflowTemplateRef:
-    name: $TEMPLATE
-  arguments:
-    parameters:
-    - name: repo
-      value: "$REPO"
-    - name: revision
-      value: "$REVISION"
-    - name: test-args
-      value: "$TEST_ARGS"
-EOF
-) || { echo "[cargo-remote] submit failed: $WF_OUT"; local_limited "$@"; }
+# run-id: ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$  (cr-<repo16>-<sha8>-<rand6>)
+slug=$(basename "$REPO" .git | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | tr -s '-')
+slug="${slug:0:16}"; slug="${slug#-}"; slug="${slug%-}"
+rand=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 6)
+RUN_ID="cr-${slug:-repo}-${REVISION:0:8}-${rand}"
+RUN_ID="${RUN_ID//--/-}"
+[[ "$RUN_ID" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || local_limited "could not form a valid run-id ($RUN_ID)" "$@"
+WF_NAME="ci-run-$RUN_ID"
 
-WF_NAME="${WF_OUT#workflow.argoproj.io/}"
-echo "[cargo-remote] workflow: $WF_NAME"
-echo "[cargo-remote] waiting for pod..."
+# Optional per-repo sizing (the Sensor defaults to 1000m / 2Gi / 4Gi).
+jq -n --arg template "$TEMPLATE" --arg run_id "$RUN_ID" --arg repo "$REPO" \
+      --arg revision "$REVISION" --arg test_args "$TEST_ARGS" \
+      --arg cpu "${CARGO_REMOTE_CPU_REQUEST:-}" \
+      --arg mreq "${CARGO_REMOTE_MEMORY_REQUEST:-}" \
+      --arg mlim "${CARGO_REMOTE_MEMORY_LIMIT:-}" \
+    '{template: $template, "run-id": $run_id, repo: $repo, revision: $revision, "test-args": $test_args}
+     + (if $cpu  != "" then {"cpu-request": $cpu}     else {} end)
+     + (if $mreq != "" then {"memory-request": $mreq} else {} end)
+     + (if $mlim != "" then {"memory-limit": $mlim}   else {} end)' \
+    > "$TMPD/body" || local_limited "could not build the request body" "$@"
 
-# Poll for a running pod (up to 3 minutes)
-POD=""
-for i in $(seq 1 90); do
-    POD=$($KCT get pods -n argo-workflows \
-        -l "workflows.argoproj.io/workflow=$WF_NAME" \
-        -o jsonpath='{.items[?(@.status.phase!="Pending")].metadata.name}' 2>/dev/null | awk '{print $1}')
-    [[ -n "$POD" ]] && break
-    sleep 2
-done
+# Header file: built from the token file without the value passing argv.
+( umask 077
+  { printf 'Authorization: Bearer '; tr -d '\r\n' < "$CI_RUN_TOKEN_FILE"; printf '\n'; } > "$TMPD/hdr" ) \
+    || local_limited "could not read the webhook token file" "$@"
 
-if [[ -z "$POD" ]]; then
-    echo "[cargo-remote] pod never started — check Argo UI at https://argo-ci.ardenone.com"
-    exit 1
+log "submitting $TEMPLATE run $WF_NAME (repo=$REPO rev=${REVISION:0:8} args='$TEST_ARGS')..."
+HTTP_CODE=$(curl -sS --max-time 30 -o "$TMPD/resp" -w '%{http_code}' -X POST \
+    -H @"$TMPD/hdr" -H 'Content-Type: application/json' \
+    --data-binary @"$TMPD/body" "$CI_RUN_URL" 2>"$TMPD/curl.err")
+curl_rc=$?
+rm -f "$TMPD/hdr"
+if [[ $curl_rc -ne 0 ]]; then
+    local_limited "webhook POST failed (curl exit $curl_rc: $(head -c 200 "$TMPD/curl.err"))" "$@"
+fi
+if [[ ! "$HTTP_CODE" =~ ^2 ]]; then
+    local_limited "webhook POST returned HTTP $HTTP_CODE" "$@"
 fi
 
-echo "[cargo-remote] streaming logs from $POD..."
-$KCT logs -n argo-workflows "$POD" -c main -f 2>/dev/null || true
+# ---- wait for the Workflow to appear --------------------------------------
+# A 2xx only means the EventSource took the event; the Sensor's filters decide
+# whether a Workflow is created.
+deadline=$((SECONDS + APPEAR_TIMEOUT))
+WF_JSON=""
+while (( SECONDS < deadline )); do
+    if WF_JSON=$(kro get workflow "$WF_NAME" -n "$CI_RUN_NAMESPACE" -o json 2>/dev/null); then
+        break
+    fi
+    WF_JSON=""
+    sleep 3
+done
+[[ -n "$WF_JSON" ]] || \
+    local_limited "workflow $WF_NAME did not appear within ${APPEAR_TIMEOUT}s (Sensor filter rejected it or the lane is down)" "$@"
+log "workflow: $WF_NAME (namespace $CI_RUN_NAMESPACE)"
 
-# Poll for final workflow phase (up to 35 minutes beyond log stream)
-for i in $(seq 1 210); do
-    PHASE=$($KCT get workflow "$WF_NAME" -n argo-workflows \
-        -o jsonpath='{.status.phase}' 2>/dev/null)
-    case "$PHASE" in
-        Succeeded) echo "[cargo-remote] PASSED"; exit 0 ;;
-        Failed|Error) echo "[cargo-remote] FAILED (see $WF_NAME in Argo UI)"; exit 1 ;;
-    esac
-    sleep 10
+wf_phase() { jq -r '.status.phase // ""' <<<"$WF_JSON"; }
+wf_message() { jq -r '.status.message // ""' <<<"$WF_JSON"; }
+
+# verify_pod_state -> "<pod> <main-container state>" for the verify step's pod.
+verify_pod_state() {
+    kro get pods -n "$CI_RUN_NAMESPACE" -l "workflows.argoproj.io/workflow=$WF_NAME" -o json 2>/dev/null |
+        jq -r '[.items[]
+                | select(((.metadata.annotations["workflows.argoproj.io/node-name"] // "") | test("\\.verify(\\(\\d+\\))?$"))
+                         or (.metadata.name | test("-verify-")))
+                | {n: .metadata.name,
+                   s: ((.status.containerStatuses // []) | map(select(.name == "main")) | .[0].state // {} | keys | .[0] // "none")}]
+               | sort_by(.s == "waiting" or .s == "none") | .[0] // empty | "\(.n) \(.s)"'
+}
+
+# ---- wait for the verify step to start ------------------------------------
+log "waiting for the verify step to start (up to ${START_TIMEOUT}s; lane queue + image pull)..."
+deadline=$((SECONDS + START_TIMEOUT))
+POD=""; STATE=""; next_beat=$((SECONDS + 60))
+while :; do
+    read -r POD STATE <<<"$(verify_pod_state)"
+    [[ "$STATE" == running || "$STATE" == terminated ]] && break
+    if J=$(kro get workflow "$WF_NAME" -n "$CI_RUN_NAMESPACE" -o json 2>/dev/null); then
+        WF_JSON="$J"
+        case "$(wf_phase)" in
+            Succeeded)
+                # Too fast to observe the pod, but Succeeded is authoritative:
+                # the verify script exits 0 only on Result: pass.
+                log "PASSED ($WF_NAME succeeded before its pod was observed)"; exit 0 ;;
+            Failed|Error)
+                read -r POD STATE <<<"$(verify_pod_state)"
+                [[ "$STATE" == running || "$STATE" == terminated ]] && break
+                # main never ran: admission, scheduling or image-pull failure.
+                local_limited \
+                    "workflow $WF_NAME ended $(wf_phase) before the verify step ran (pod=${POD:-none}): $(wf_message)" "$@" ;;
+        esac
+    fi
+    if (( SECONDS >= deadline )); then
+        local_limited "INFRASTRUCTURE: $WF_NAME accepted but its verify step did not start within ${START_TIMEOUT}s (pod=${POD:-none} state=${STATE:-none}); the remote run is left to expire on its own deadline" "$@"
+    fi
+    if (( SECONDS >= next_beat )); then
+        log "still queued: phase=$(wf_phase) pod=${POD:-none} state=${STATE:-none}"
+        next_beat=$((SECONDS + 60))
+    fi
+    sleep 3
 done
 
-echo "[cargo-remote] timed out — workflow: $WF_NAME"
-exit 1
+# ---- stream the verify output and wait for the verdict -------------------
+LOGF="$TMPD/verify.log"
+: > "$LOGF"
+if [[ -n "$POD" ]]; then
+    log "streaming logs from $POD..."
+    ( kro_stream logs -f -n "$CI_RUN_NAMESPACE" "$POD" -c main 2>/dev/null | tee -a "$LOGF" ) &
+    LOGS_PID=$!
+fi
+
+deadline=$((SECONDS + RUN_TIMEOUT))
+next_beat=$((SECONDS + 60))
+read_failures=0
+PHASE=""
+while :; do
+    if J=$(kro get workflow "$WF_NAME" -n "$CI_RUN_NAMESPACE" -o json 2>/dev/null); then
+        WF_JSON="$J"; read_failures=0
+        PHASE=$(wf_phase)
+        case "$PHASE" in Succeeded|Failed|Error) break ;; esac
+    else
+        read_failures=$((read_failures + 1))
+        # ~5 minutes of consecutive read failures at 5s per poll (+ timeouts).
+        (( read_failures >= 60 )) && infra_fail "lost contact with $CI_RUN_KUBE_SERVER while following $WF_NAME"
+    fi
+    (( SECONDS >= deadline )) && infra_fail "$WF_NAME still ${PHASE:-unknown} after ${RUN_TIMEOUT}s"
+    if (( SECONDS >= next_beat )); then
+        log "running: phase=${PHASE:-unknown} (verify output prints when the step completes)"
+        next_beat=$((SECONDS + 60))
+    fi
+    sleep 5
+done
+
+# Let the stream drain (it ends when the container exits); bound the wait.
+if [[ -n "$LOGS_PID" ]]; then
+    for _ in $(seq 1 30); do kill -0 "$LOGS_PID" 2>/dev/null || break; sleep 1; done
+    kill "$LOGS_PID" 2>/dev/null; wait "$LOGS_PID" 2>/dev/null; LOGS_PID=""
+fi
+
+if [[ "$PHASE" == Succeeded ]]; then
+    log "PASSED ($WF_NAME)"
+    exit 0
+fi
+
+# Failed or Error: classify from the verify output. If the stream missed it,
+# read the retained pod (podGC keeps pods of failed workflows).
+if ! grep -qE '^(Result: |FAILED: clone)' "$LOGF" && [[ -n "$POD" ]]; then
+    if kro logs -n "$CI_RUN_NAMESPACE" "$POD" -c main > "$TMPD/verify.full" 2>/dev/null; then
+        [[ -s "$LOGF" ]] || cat "$TMPD/verify.full"
+        cat "$TMPD/verify.full" > "$LOGF"
+    fi
+fi
+
+if grep -qE '^FAILED: clone' "$LOGF"; then
+    local_limited "the ci lane could not clone $REPO (a private repo outside ci-reader's list in declarative-config nixos/chi1/forgejo-ci-reader.nix, or a credential fault); this is not a test result — running locally" "$@"
+fi
+if grep -qE '^Result: fail' "$LOGF"; then
+    step=$(grep -m1 -E '^Failed step: ' "$LOGF" | sed 's/^Failed step: //')
+    log "FAILED: ${step:-verify} ($WF_NAME, phase $PHASE)"
+    exit 1
+fi
+infra_fail "$WF_NAME ended $PHASE without a verify result: $(wf_message)"

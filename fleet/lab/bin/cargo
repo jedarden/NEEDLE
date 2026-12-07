@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Cargo wrapper: offloads heavy commands to iad-ci, limits local runs via cgroup.
+# Cargo wrapper: offloads `cargo test` on a clean, pushed tree to the
+# ardenone-cluster Argo `ci` lane through cargo-remote (POST /ci-run; iad-ci is
+# retired, needle-3d9c7a2a), limits local runs via cgroup.
 #
 # Tracked copy of the wrapper deployed at ~/.local/bin/cargo on lab and
 # codinghome (upstream lives in operator dotfiles; no repo claimed it as of
@@ -176,7 +178,8 @@ local_limited() {
         "$REAL_CARGO" "$@"
 }
 
-# Enable rust-verify for cargo test on git repos with remotes
+# cargo test in a git repo with an origin goes to cargo-remote, which decides
+# between the ci lane (rust-verify via /ci-run) and a local limited run.
 if [[ "$SUBCOMMAND" == "test" ]]; then
     if git rev-parse --git-dir &>/dev/null 2>&1 && \
        git remote get-url origin &>/dev/null 2>&1; then
