@@ -2577,7 +2577,7 @@ pub fn discover_native_bead_binary() -> Option<PathBuf> {
 mod bead_route_router_detection_tests {
     use super::{first_native_bead_binary, is_bead_route_router, BEAD_ROUTE_ROUTER_MARKER};
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     fn fixture_dir() -> tempfile::TempDir {
         tempfile::tempdir().expect("router-detection fixture tempdir")

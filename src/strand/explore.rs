@@ -7309,6 +7309,11 @@ mod tests {
         assert!(summaries.iter().any(|event| event.data["exclusion_reasons"]
             .as_array()
             .is_some_and(|reasons| reasons.contains(&serde_json::json!("selected_tier:tier1")))));
+        assert!(summaries.iter().any(|event| event.data["exclusion_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.contains(&serde_json::json!(
+                "lower_tiers_skipped:higher_tier_claimable"
+            )))));
 
         let mut drained = workspaces.clone();
         drained[0].1.clear();
