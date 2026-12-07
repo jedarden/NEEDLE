@@ -100,7 +100,7 @@ The in-process clause was added after 2026-08-05, when `test_config()` in
 `.beads/issues.jsonl` to 0 bytes (2302 beads, recovered from git). The
 subprocess clause above was already in force and did not cover this shape.
 
-**Do not run `cargo test` locally.** Tests run on iad-ci automatically when you push to `main`. The trigger chain is a GitHub webhook fed by Forgejo's server-side push mirror (`github.com/jedarden/NEEDLE`), so the workflow for your push appears only after the mirror leg — minutes, not seconds. Observed 2026-10-23: one push triggered in ~3 min; another never triggered at all — its commits were confirmed on GitHub 86 min after push with no workflow for that revision; the mirror's sync schedule (and the webhook leg) drive the variance. A 2-minute wait will almost always find nothing.
+**Do not run `cargo test` locally.** Full verification is the `needle-ci` workflow, which runs on push to `main`. **CI host change (2026-12-07):** iad-ci is retired (unschedulable since 2026-11-30, hard stop 2026-12-08 17:00 CT) and nothing should depend on it. `needle-ci` moves to the **Argo Workflows `ci` lane on ardenone-cluster** (namespace `ci`; templates vendored under `declarative-config/k8s/ardenone-cluster/ci/`; trigger is the shared `argo-events/ci-generic-sensor.yml` fed by the Forgejo push webhook `https://webhooks-ardenone-cluster.ardenone.com/ci-push`). Status per `declarative-config/docs/spot-exit/ci-move-list.md` row 1: **NEEDS-PORT on ardenone-cluster, port in progress** (declarative-config `ec425cd45`, `declarat-b622eb36`), tracked by `declarat-33d4f455`. Until its push cutover is enabled in the Sensor, a push may produce **no** workflow at all; an empty poll is not a green CI. The destination run is named `needle-ci-<first 12 of SHA>` and posts commit status context `ardenone-cluster/needle-ci`.
 
 After pushing, poll for the triggered workflow and wait for it to complete:
 
@@ -113,8 +113,8 @@ git push origin main
 # Wait up to 40 min for the workflow to appear (mirror propagation is minutes,
 # with real variance: ~3 min on one push 2026-10-23; another push never
 # triggered at all).
-# Reads go through the credential-free tailnet endpoint — the iad-ci kubeconfig
-# auth is dead and cannot even read. Match on the revision parameter, not
+# Reads go through the credential-free, read-only tailnet endpoint for
+# ardenone-cluster (namespace `ci`); it cannot submit or delete. Match on the revision parameter, not
 # creation time alone: a workflow that appears quickly may belong to an older
 # queued push, and periodic `needle-ci-periodic-*` runs carry revision=main.
 # If the loop exhausts empty, poll again later — mirror lag is not a green CI,
@@ -123,7 +123,7 @@ git push origin main
 WF=""
 for i in $(seq 120); do
   sleep 20
-  WF=$(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  WF=$(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get workflows --sort-by=.metadata.creationTimestamp \
     -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.creationTimestamp} {.spec.arguments.parameters[?(@.name=="revision")].value}{"\n"}{end}' \
     2>/dev/null | awk -v t="$PUSH_TIME" -v sha="$SHA" '$2 >= t && $1 ~ /^needle-ci-/ && $3 == sha {print $1}' | tail -1)
@@ -137,7 +137,7 @@ echo "Workflow: $WF"
 # (needle-ci declares 1 h after success, 48 h after failure; the controller
 # default for other templates is 5 min / 30 min).
 for i in $(seq 60); do
-  PHASE=$(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  PHASE=$(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get workflow "$WF" -o jsonpath='{.status.phase}' 2>/dev/null)
   echo "[$i] $WF phase=$PHASE"
   if [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" || "$PHASE" == "Error" ]]; then break; fi
@@ -151,13 +151,13 @@ done
 # the pods eventually, so fetch promptly. The verify log ends with a
 # "Definition of Done Summary" listing every failed check and exit code.
 if [[ "$PHASE" != "Succeeded" ]]; then
-  kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get pods -l workflows.argoproj.io/workflow="$WF" \
     -o custom-columns='NAME:.metadata.name,PHASE:.status.phase'
-  for POD in $(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  for POD in $(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get pods -l workflows.argoproj.io/workflow="$WF" \
     -o jsonpath='{range .items[?(@.status.phase=="Failed")]}{.metadata.name}{"\n"}{end}'); do
-    kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+    kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
       logs "$POD" -c main --tail=200
   done
 fi

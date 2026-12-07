@@ -24,7 +24,7 @@ Consequence: An agent can satisfy (4), be accepted by NEEDLE because (3) is unse
 
 The agent-facing gate runs the fast lane; CI runs both lanes.
 
-**Rationale:** `cargo test` is intercepted on ex44/lab and submitted to iad-ci when the tree is clean, so it is NOT fast feedback. The fast lane must be truly local.
+**Rationale:** `cargo test` is intercepted on codinghome/lab and submitted to remote `rust-verify` (the ardenone-cluster `ci` lane; formerly iad-ci, retired 2026-12-08) when the tree is clean, so it is NOT fast feedback. The fast lane must be truly local.
 
 ### 2. Aggregate, Never Abort on First Failure
 

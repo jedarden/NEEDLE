@@ -29,7 +29,7 @@ its targets (lib, bins, tests and benches vs lib and bins), so a second pass
 could never surface an error clippy missed — and it re-ran in full every time,
 because clippy and check keep separate fingerprints.
 
-**Slow lane** (tests, submitted to iad-ci when tree is clean):
+**Slow lane** (tests, submitted to remote `rust-verify` when tree is clean — the ardenone-cluster `ci` lane; iad-ci is retired):
 - `cargo test --lib`
 - `cargo test --test integration_tests` (or representative sample)
 

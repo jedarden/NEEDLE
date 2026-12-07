@@ -215,7 +215,7 @@ Key points for agents working NEEDLE beads:
 - Always commit changes with bead ID in commit message: `feat(needle-XYZ): description`
 - Never modify `.beads/` manually — use `bead` CLI
 - Isolate tests (see `docs/testing-isolation-patterns.md`)
-- Run `cargo test` remotely via iad-ci, never locally
+- Run `cargo test` remotely via the `cargo` wrapper's `rust-verify` offload (moving from the retired iad-ci to the ardenone-cluster `ci` lane), never as a bare local full run
 - Close beads with `bead close <id> --reason "..."`
 
 ---

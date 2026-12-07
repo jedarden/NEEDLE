@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-toolchain-orange.svg)](rust-toolchain.toml)
-[![iad-ci mirror status](https://img.shields.io/github/checks-status/jedarden/NEEDLE/main?label=iad-ci)](docs/post-push-ci.md)
+[![CI mirror status](https://img.shields.io/github/checks-status/jedarden/NEEDLE/main?label=ci)](docs/post-push-ci.md)
 [![Version from GitHub artifact mirror](https://img.shields.io/github/v/release/jedarden/NEEDLE)](https://github.com/jedarden/NEEDLE/releases/latest)
 
 **N**avigates **E**very **E**nqueued **D**eliverable, **L**ogs **E**ffort
@@ -510,7 +510,7 @@ NEEDLE is hosted **Forgejo-first**: [`git.ardenone.com`](https://git.ardenone.co
 |---------|----------------|-------|
 | **Authoritative repository** | [`git.ardenone.com/jedarden/NEEDLE`](https://git.ardenone.com/jedarden/NEEDLE) | `origin` on every machine. All commits, branches, and `v*` release tags are pushed here. Publicly cloneable — the web UI asks for a login, `git clone` does not |
 | **Read-only mirror** | [`github.com/jedarden/NEEDLE`](https://github.com/jedarden/NEEDLE) | Synced by a Forgejo **server-side** push mirror on every push (`sync_on_commit`). Nothing is ever pushed to GitHub from a client |
-| **CI** | Argo Workflows on the `iad-ci` cluster (`needle-ci` pipeline) | GitHub Actions are disabled. The pipeline triggers on push and posts its verdict as a commit status on the mirror — the `iad-ci` badge at the top of this README reads that status. See [post-push CI](docs/post-push-ci.md) |
+| **CI** | Argo Workflows `ci` lane on ardenone-cluster (`needle-ci` pipeline) | GitHub Actions are disabled. The pipeline triggers on push and posts its verdict as a commit status on the mirror — the `ci` badge at the top of this README reads that status. The previous host, iad-ci, is retired (2026-12-08); the move is tracked by `declarat-33d4f455` (move-list row 1: NEEDS-PORT, port in progress). See [post-push CI](docs/post-push-ci.md) |
 | **Releases** | [GitHub Releases](https://github.com/jedarden/NEEDLE/releases/latest) on the mirror | The `release` lane of `needle-ci` pushes the `v*` tag to Forgejo, then publishes the built binaries to GitHub Releases — the public download surface the one-line installer fetches from |
 
 In short: **clone and push to Forgejo.** Read mirrored source and CI status on

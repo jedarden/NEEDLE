@@ -164,7 +164,7 @@ pre-existing tree failure, because blocking on it only produces a
 compile") still blocks: it may be yours. CI keeps running the unscoped lane —
 `main` must compile as a whole, and that is the gate that enforces it.
 
-**Slow lane** (tests, may submit to iad-ci):
+**Slow lane** (tests, may submit to the CI lane via the `cargo` wrapper):
 - `cargo test --lib` (unit tests)
 - `cargo test --test integration_tests` (core integration tests)
 - `cargo test --test p2_integration_tests` (Pluck, Mend, Explore, and Knot)
@@ -210,9 +210,9 @@ to be worth explaining when they happen.
 
 ### On this Host
 
-The `cargo` wrapper may offload a clean repository to iad-ci and use a resource-limited local fallback for a dirty repository. Do not assume a command ran remotely; report what actually ran and its result.
+The `cargo` wrapper may offload a clean repository to remote `rust-verify` (being retargeted from the retired iad-ci to the ardenone-cluster `ci` lane's `/ci-run` endpoint, 2026-12-07) and uses a resource-limited local fallback for a dirty repository or an unavailable remote. Do not assume a command ran remotely; report what actually ran and its result.
 
-The authoritative full verification is the `needle-ci` workflow on iad-ci after a push to `main`. Do not claim full-suite success from the fast lane alone.
+The authoritative full verification is the `needle-ci` workflow after a push to `main`. iad-ci is retired (unschedulable since 2026-11-30); `needle-ci` is moving to the Argo Workflows `ci` lane on ardenone-cluster (`kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`), move-list row 1 NEEDS-PORT with the port in progress, tracked by `declarat-33d4f455`. Until that push cutover is enabled, no workflow may run for your push: report verification as pending, not passed. Do not claim full-suite success from the fast lane alone.
 
 If CI fails, record the failure on the bead, fix it, and do not close the bead as successfully completed.
 

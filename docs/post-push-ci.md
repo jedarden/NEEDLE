@@ -4,24 +4,39 @@ Post-push CI is a separate lifecycle from the local validation gates. Local
 gates remain the pre-push worker gate; they do not replace the authoritative
 Forgejo/Argo result.
 
-## Manual runbook — verifying a push on iad-ci
+## Manual runbook — verifying a push on the ardenone-cluster `ci` lane
 
 The automated reconciler below is the normal path. When a push needs to be
 verified by hand, use this runbook. It mirrors the recipe in
 [`NEEDLE/CLAUDE.md`](../CLAUDE.md) ("Do not run `cargo test` locally") —
 update both together.
 
-Facts it relies on (verified against the live cluster 2026-10-23):
+**CI host change (2026-12-07):** iad-ci is retired (unschedulable since
+2026-11-30, hard stop 2026-12-08 17:00 CT); nothing should depend on it.
+`needle-ci` moves to the Argo Workflows `ci` lane on ardenone-cluster:
+namespace `ci`, templates vendored under
+`declarative-config/k8s/ardenone-cluster/ci/`, triggered by the shared
+`argo-events/ci-generic-sensor.yml` from the Forgejo push webhook
+`https://webhooks-ardenone-cluster.ardenone.com/ci-push` (no GitHub mirror
+leg). Status per `declarative-config/docs/spot-exit/ci-move-list.md` row 1:
+**NEEDS-PORT on ardenone-cluster, port in progress** (declarative-config
+`ec425cd45`, `declarat-b622eb36`), tracked by `declarat-33d4f455`. Until the
+push cutover is enabled in the Sensor, a push may produce no workflow; an
+empty poll is not a green CI. Destination runs are named
+`needle-ci-<first 12 of SHA>` and post commit status context
+`ardenone-cluster/needle-ci`.
 
-- **Trigger chain:** Forgejo push → Forgejo's server-side GitHub push mirror
+Facts below were verified against iad-ci on 2026-10-23; the podGC/TTL and
+queue-wait behavior is carried over by the port. Re-verify on the new lane:
+
+- **Trigger chain (iad-ci, historical):** Forgejo push → Forgejo's server-side GitHub push mirror
   → GitHub webhook → `needle-ci` WorkflowTemplate. The mirror leg takes
   minutes, not seconds — observed ~3 min on one push, and on another it never
   fired at all: commits confirmed on GitHub 86 min after push, no workflow
   for that revision (2026-10-23). A 2-minute wait finds nothing, and even
   25 min can miss.
-- **Reads are credential-free:** `kubectl --server=http://traefik-iad-ci:8001`
-  reads workflows, pods, and logs. The `~/.kube/iad-ci.kubeconfig` auth is
-  dead (Unauthorized) and cannot even read — do not use it.
+- **Reads are credential-free:** `kubectl --server=http://traefik-ardenone-cluster:8001 -n ci`
+  reads workflows, pods, and logs. It is read-only: it cannot submit or delete.
 - **Failed runs keep their pods:** the `needle-ci` WorkflowTemplate overrides
   the controller-default `podGC: OnPodCompletion` with
   `podGC: OnWorkflowSuccess`. A failed run's verify/shard pods stay up with
@@ -56,7 +71,7 @@ git push origin main
 WF=""
 for i in $(seq 120); do
   sleep 20
-  WF=$(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  WF=$(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get workflows --sort-by=.metadata.creationTimestamp \
     -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.creationTimestamp} {.spec.arguments.parameters[?(@.name=="revision")].value}{"\n"}{end}' \
     2>/dev/null | awk -v t="$PUSH_TIME" -v sha="$SHA" '$2 >= t && $1 ~ /^needle-ci-/ && $3 == sha {print $1}' | tail -1)
@@ -66,7 +81,7 @@ echo "Workflow: $WF"
 
 # Poll until done (Running can be lock queue wait; objects are TTL-reaped)
 for i in $(seq 60); do
-  PHASE=$(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  PHASE=$(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get workflow "$WF" -o jsonpath='{.status.phase}' 2>/dev/null)
   echo "[$i] $WF phase=$PHASE"
   if [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" || "$PHASE" == "Error" ]]; then break; fi
@@ -75,48 +90,27 @@ done
 
 # On failure, fetch logs from the retained pods (podGC: OnWorkflowSuccess)
 if [[ "$PHASE" != "Succeeded" ]]; then
-  kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get pods -l workflows.argoproj.io/workflow="$WF" \
     -o custom-columns='NAME:.metadata.name,PHASE:.status.phase'
-  for POD in $(kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+  for POD in $(kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
     get pods -l workflows.argoproj.io/workflow="$WF" \
     -o jsonpath='{range .items[?(@.status.phase=="Failed")]}{.metadata.name}{"\n"}{end}'); do
-    kubectl --server=http://traefik-iad-ci:8001 -n argo-workflows \
+    kubectl --server=http://traefik-ardenone-cluster:8001 -n ci \
       logs "$POD" -c main --tail=200
   done
 fi
 ```
 
-## Manual WorkflowTemplate submission — blocked without a live kubeconfig
+## Manual WorkflowTemplate submission — no agent write path
 
-The environment guide's "Submitting a workflow manually" recipe creates a
-Workflow through `~/.kube/iad-ci.kubeconfig`. That kubeconfig's bearer
-token expires repeatedly — dead from 2026-09-24, and again since
-2026-10-22 (`kubeconfig-expiry-sweep` lists `iad-ci.kubeconfig` as
-expired). Verified live 2026-10-23: it cannot even read, and the
-credential-free endpoint cannot fill the gap because the proxy's RBAC is
-read-only (`auth can-i create workflows.argoproj.io` → `no`).
-
-Failure signature of the dead-kubeconfig recipe — recognize it, don't
-retry it: repeated `memcache.go:265] "Unhandled Error" err="couldn't get
-current server API group list: the server has asked for the client to
-provide credentials"` warnings, ending in `error: You must be logged in
-to the server (the server has asked for the client to provide
-credentials)`, exit 1.
-
-Pre-flight before any manual submission:
-
-```bash
-kubectl --kubeconfig=/home/coding/.kube/iad-ci.kubeconfig \
-  auth can-i create workflows.argoproj.io -n argo-workflows   # need: yes
-```
-
-`no` — or the Unauthorized signature above — means manual submission from
-codinghome is blocked. Unblock paths: an operator re-issues the kubeconfig
-(check `~/.local/state/kubeconfig-expiry-sweep/last-report.json`), or a
-human submits from the Argo UI (`https://argo-ci.ardenone.com`, Google
-SSO, VPN only). Report the task blocked with that unblock path; do not
-loop on the dead recipe.
+There is no agent write path to the `ci` lane: the read-only proxy's RBAC
+cannot create workflows, and the old iad-ci kubeconfig and Argo UI
+(`argo-ci.ardenone.com`) belong to the retired cluster — do not use them.
+To re-run one commit, use the lane's authenticated `needle-rerun` endpoint
+(served by `forgejo-eventsource` on ardenone-cluster, payload
+`{"after": "<40-hex sha>"}`) once its cutover is enabled; otherwise report the
+task blocked on `declarat-33d4f455` (move-list row 1).
 
 There is no status fallback: neither Forgejo nor the GitHub mirror
 carries commit statuses for NEEDLE (`total_count: 0` on both, checked
@@ -186,8 +180,10 @@ The `noop` fixture is stored in
 [`examples/adapters/noop.yaml`](../examples/adapters/noop.yaml).
 
 The template is deployed by ArgoCD application
-`argo-workflows-ns-iad-ci`; inspect that Application after pushing the
-declarative-config change. The negative scratch proof deliberately removed the
+`ci-ns-ardenone-cluster` (ardenone-manager), from
+`declarative-config/k8s/ardenone-cluster/ci/needle-quickstart-gate-workflowtemplate.yml`;
+inspect that Application after pushing the declarative-config change.
+(It was `argo-workflows-ns-iad-ci` on the retired iad-ci.) The negative scratch proof deliberately removed the
 `install_bead` call from `install.sh`; `needle-quickstart-gate` then failed at
 the backend/doctor assertions as intended.
 
