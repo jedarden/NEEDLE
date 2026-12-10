@@ -47,9 +47,44 @@
       "authority_path": "/home/coding/NEEDLE",
       "clients": ["lab"]
     },
+    "jedarden/options-analysis": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/options-analysis",
+      "clients": ["lab"]
+    },
+    "jedarden/organic-seo": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/organic-seo",
+      "clients": ["lab"]
+    },
+    "jedarden/prediction-markets": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/prediction-markets",
+      "clients": ["lab"]
+    },
+    "jedarden/saas-discovery": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/saas-discovery",
+      "clients": ["lab"]
+    },
     "jedarden/shephrd": {
       "authority_host": "codinghome",
       "authority_path": "/home/coding/shephrd",
+      "clients": ["lab"]
+    },
+    "jedarden/shorts-studio": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/shorts-studio",
+      "clients": ["lab"]
+    },
+    "jedarden/slideshow-app-studio": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/slideshow-app-studio",
+      "clients": ["lab"]
+    },
+    "jedarden/tiktok-engine": {
+      "authority_host": "codinghome",
+      "authority_path": "/home/coding/tiktok-engine",
       "clients": ["lab"]
     }
   }
