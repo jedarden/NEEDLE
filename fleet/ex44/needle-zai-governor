@@ -11,7 +11,9 @@ FLOOR=1
 CEILING=${#ELASTIC_UNITS[@]}
 INITIAL_DESIRED=4
 TOLERATED_AFFECTED_REQUESTS=1
-KCTL=(kubectl --server=http://traefik-apexalgo-iad:8001)
+# The fleet GLM gateway is ardenone-cluster devpod/zai-proxy since 2026-12-11
+# (apexalgo-iad died with the Spot exit; needle-bf0f6663). Read-only proxy.
+KCTL=(kubectl --server=http://traefik-ardenone-cluster:8001)
 NEEDLE_BIN="${NEEDLE_BIN:-$HOME/.needle/bin/needle}"
 
 stop_is_safe() {
@@ -95,7 +97,7 @@ desired=$(<"$STATE_FILE")
 # rather than treating each retry line as a separate worker. One affected
 # request holds the boundary; multiple affected requests or any terminal 429
 # remove a worker, and a completely clean productive window adds one.
-counts=$("${KCTL[@]}" logs -n mcp -l app=zai-proxy --all-containers=true \
+counts=$("${KCTL[@]}" logs -n devpod -l app=zai-proxy,version=production --all-containers=true \
     --prefix --since=100s 2>/dev/null \
     | awk '
         /429 .*retrying/ { retry_lines++ }

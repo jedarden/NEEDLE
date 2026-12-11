@@ -6,7 +6,7 @@
       "options": {
         "apiKey": "proxy-handles-auth",
         "apiKeyRequired": true,
-        "baseURL": "https://zai-proxy-mcp-apexalgo-iad-ts.ardenone.com:8444"
+        "baseURL": "https://traefik-ardenone-cluster.tail1b1987.ts.net:8444"
       },
       "models": {
         "glm-5.3-flash": {

@@ -21,8 +21,12 @@ The adapter never accepts an API key or copies ZCode's credential store.
 
 For the internal proxy, start from
 [`zcode-zai-proxy.example.json`](zcode-zai-proxy.example.json), set
-`network.caCertFile` to the current apexalgo-iad cluster CA PEM, and install it
-as `~/.zcode/cli/config.json` with mode `0600`. The placeholder API key is
+`network.caCertFile` to the current ardenone-cluster CA PEM, and install it
+as `~/.zcode/cli/config.json` with mode `0600`. The proxy is ardenone-cluster's
+`devpod/zai-proxy` (apexalgo-iad's died with the 2026-12-08 Spot exit). Read
+its CA without credentials from `status.ca` of the newest CertificateRequest
+for Certificate `zai-proxy-vpn-cert` in namespace `devpod`; codinghome keeps a
+copy at `~/.config/zai-proxy/ardenone-cluster-ca.pem`. The placeholder API key is
 intentional: the proxy replaces it with its upstream credential.
 
 Keep TLS validation enabled. If the proxy leaf was issued by an expired or
