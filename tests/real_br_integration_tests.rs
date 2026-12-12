@@ -2500,6 +2500,10 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
         which::which("git").context("git is required by fallback verification")?,
         bin_dir.join("git"),
     )?;
+    std::fs::copy(
+        which::which("tar").context("tar is required by the clean HEAD extraction")?,
+        bin_dir.join("tar"),
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2527,6 +2531,17 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
     // Model a clean native Git workspace without treating shim HOME/bin files
     // as product changes. Native checkpoint files remain available to Git.
     std::fs::write(workspace.join("README.md"), "Saturated-host fixture\n")?;
+    // The close-evidence gate accepts only allow-listed commands and re-runs
+    // them from a clean extraction of HEAD (needle-165ab6f6), so the fixture
+    // commits the verifier its agent claims, as the canary fixtures do.
+    let verifier = workspace.join("scripts/definition-of-done.sh");
+    std::fs::create_dir_all(workspace.join("scripts"))?;
+    std::fs::write(&verifier, "#!/bin/sh\nset -eu\ntest -f README.md\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755))?;
+    }
     std::fs::write(
         workspace.join(".gitignore"),
         ".test-bin/\n.test-home/\n.beads/beads.db\n.beads/beads.db-*\n",
@@ -2536,6 +2551,7 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
         vec![
             "add",
             "README.md",
+            "scripts/definition-of-done.sh",
             ".gitignore",
             ".needle.yaml",
             ".beads/config.json",
@@ -2582,7 +2598,7 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
     std::fs::write(
         adapters.join("sat-agent.yaml"),
         format!(
-            "name: sat-agent\ndescription: deterministic closer for the saturated-host fixture\nagent_cli: /bin/true\ninvoke_template: \"cd {{workspace}} && CLAIM=$({} show {{bead_id}} --json) && TOKEN=${{CLAIM#*claim_epoch}} && TOKEN=${{TOKEN#*:}} && TOKEN=${{TOKEN%%,*}} && test -n $TOKEN && {} close {{bead_id}} --reason 'closed by saturated-host fixture\\n\\n```verified:\\ntrue exit=0\\n```' --fencing-token $TOKEN --no-auto-flush\"\ntimeout_secs: 120\nprovider: local\nmodel: e2e\n",
+            "name: sat-agent\ndescription: deterministic closer for the saturated-host fixture\nagent_cli: /bin/true\ninvoke_template: \"cd {{workspace}} && CLAIM=$({} show {{bead_id}} --json) && TOKEN=${{CLAIM#*claim_epoch}} && TOKEN=${{TOKEN#*:}} && TOKEN=${{TOKEN%%,*}} && test -n $TOKEN && {} close {{bead_id}} --reason 'closed by saturated-host fixture\\n\\n```verified:\\nscripts/definition-of-done.sh --fast exit=0\\n```' --fencing-token $TOKEN --no-auto-flush\"\ntimeout_secs: 120\nprovider: local\nmodel: e2e\n",
             pinned_bead.display(),
             pinned_bead.display()
         ),
@@ -2824,7 +2840,7 @@ fn saturated_host_worker_stays_resident_until_load_clears() -> Result<()> {
     let shown = String::from_utf8_lossy(&shown.stdout);
     assert!(
         shown.contains("\"status\":\"closed\""),
-        "canary bead should be closed after restoration: {shown}"
+        "canary bead should be closed after restoration: {shown}; worker stderr: {stderr}"
     );
 
     Ok(())
