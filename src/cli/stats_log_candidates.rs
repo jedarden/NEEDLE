@@ -117,10 +117,14 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
 
-        // Opening any of these out-of-window `*.jsonl` directories fails.
+        // Opening either out-of-window directory as a log fails on read.
         std::fs::create_dir(old_day.join("old.jsonl")).unwrap();
         std::fs::create_dir(old_split_day.join("old.jsonl")).unwrap();
-        std::fs::create_dir(root.join("worker-session-2020-01-03.jsonl")).unwrap();
+        // This is a regular file: a mistaken File::open fails with EACCES.
+        let old_file = root.join("worker-session-2020-01-03.jsonl");
+        std::fs::write(&old_file, "old\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&old_file, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let kept = current_day.join("current.jsonl");
         std::fs::write(&kept, "\n").unwrap();
@@ -133,5 +137,6 @@ mod tests {
         for file in files {
             telemetry::stream_log_file(&file, Some(since), None, |_| {}).unwrap();
         }
+        std::fs::set_permissions(&old_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
