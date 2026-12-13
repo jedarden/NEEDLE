@@ -8,6 +8,7 @@
 //! Leaf module — depends only on `types`.
 
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::Result;
@@ -204,9 +205,13 @@ impl StatsAggregator {
     }
 
     /// Load and process a single JSONL file.
+    ///
+    /// Lines are streamed rather than read whole, so file size does not
+    /// bound peak memory.
     pub fn load_file(&mut self, path: &Path) -> Result<()> {
-        let content = std::fs::read_to_string(path)?;
-        for line in content.lines() {
+        let file = std::fs::File::open(path)?;
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line?;
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -1010,16 +1015,41 @@ pub struct ArchiveStats {
     pub bytes_spooled: u64,
 }
 
-/// Count archive handoffs without changing the grouping semantics of the
-/// regular stats dimensions. These events are deliberately independent of
-/// `attempt.resolved`: a failed handoff still needs to be visible.
-pub fn compute_archive_stats(events: &[crate::telemetry::TelemetryEvent]) -> ArchiveStats {
-    let mut stats = ArchiveStats::default();
-    for event in events {
+/// Incremental accumulator behind [`compute_stats`],
+/// [`compute_attempt_stats`], and [`compute_archive_stats`].
+///
+/// Feed events with [`Self::observe`] one at a time and take the results
+/// with [`Self::into_parts`]. This is the streaming entry point for
+/// time-bounded reads over large log roots: events are aggregated as they
+/// stream past and never retained, so peak memory is the aggregation state
+/// (one row per group, plus a `bead_id → group` map for the dispatch
+/// dimensions) — not the window.
+pub struct StatsAccumulator {
+    dimension: StatsDimension,
+    archive: ArchiveStats,
+    // bead_id → dimension key (populated from agent.dispatched events)
+    bead_key: std::collections::HashMap<String, String>,
+    rows: BTreeMap<String, StatsRow>,
+}
+
+impl StatsAccumulator {
+    /// Create an accumulator for `dimension`.
+    pub fn new(dimension: StatsDimension) -> Self {
+        StatsAccumulator {
+            dimension,
+            archive: ArchiveStats::default(),
+            bead_key: std::collections::HashMap::new(),
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Aggregate one telemetry event. Events that carry nothing for the
+    /// dimension (or for the archive counters) are ignored.
+    pub fn observe(&mut self, event: &crate::telemetry::TelemetryEvent) {
         match event.event_type.as_str() {
             "attempt.spooled" => {
-                stats.spooled += 1;
-                stats.bytes_spooled = stats.bytes_spooled.saturating_add(
+                self.archive.spooled += 1;
+                self.archive.bytes_spooled = self.archive.bytes_spooled.saturating_add(
                     event
                         .data
                         .get("bundle_bytes")
@@ -1027,11 +1057,223 @@ pub fn compute_archive_stats(events: &[crate::telemetry::TelemetryEvent]) -> Arc
                         .unwrap_or(0),
                 );
             }
-            "attempt.archive_failed" => stats.archive_failed += 1,
+            "attempt.archive_failed" => self.archive.archive_failed += 1,
+            "attempt.resolved" if self.dimension.is_attempt_dimension() => {
+                self.observe_attempt_row(event);
+            }
+            "agent.dispatched" | "outcome.classified" | "effort.recorded"
+                if !self.dimension.is_attempt_dimension() =>
+            {
+                self.observe_correlated(event);
+            }
             _ => {}
         }
     }
-    stats
+
+    /// Aggregate one `attempt.resolved` ledger row under the dimension
+    /// (port of the former `compute_attempt_stats` loop body).
+    fn observe_attempt_row(&mut self, event: &crate::telemetry::TelemetryEvent) {
+        // ADR-030 decision 5 (N-T52): rows written by tests before state
+        // directories were overridden stay in the files until they age out,
+        // but no consumer reads them.
+        let worker = event
+            .data
+            .get("worker")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let workspace = event
+            .data
+            .get("workspace")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if crate::state_dir::is_fixture_row(worker, workspace) {
+            return;
+        }
+        let key_field = match self.dimension {
+            StatsDimension::Adapter => "adapter",
+            StatsDimension::Outcome => "outcome",
+            StatsDimension::Model => "effective_model",
+            StatsDimension::RequestedModel => "requested_model",
+            StatsDimension::Workspace => "workspace",
+            // observe() only routes attempt rows to attempt dimensions.
+            StatsDimension::TemplateVersion | StatsDimension::TaskType | StatsDimension::Worker => {
+                return
+            }
+        };
+        let raw_key = event
+            .data
+            .get(key_field)
+            .or_else(|| {
+                (self.dimension == StatsDimension::RequestedModel)
+                    .then(|| event.data.get("model"))
+                    .flatten()
+            })
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        // A workspace is a path; its last component is the readable name.
+        let key = if matches!(self.dimension, StatsDimension::Workspace) {
+            raw_key
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_key)
+                .to_string()
+        } else {
+            raw_key.to_string()
+        };
+
+        let row = self.rows.entry(key.clone()).or_insert_with(|| StatsRow {
+            key,
+            ..Default::default()
+        });
+        row.beads += 1;
+        if !crate::evidence_routing::is_authoritative_attempt_row(&event.data) {
+            row.provisional += 1;
+        }
+
+        match event.data.get("outcome").and_then(|v| v.as_str()) {
+            Some("verified_success") => row.pass += 1,
+            Some("work_failure") => row.fail += 1,
+            Some("indeterminate") => row.timeout += 1,
+            Some("infrastructure_failure") => row.infra += 1,
+            Some(crate::attempt_accounting::DECOMPOSED) => row.decomposed += 1,
+            _ => {}
+        }
+
+        let tokens_in = event.data.get("tokens_in").and_then(|v| v.as_u64());
+        let tokens_out = event.data.get("tokens_out").and_then(|v| v.as_u64());
+        // Only rows that reported tokens average them in.
+        if tokens_in.is_some() || tokens_out.is_some() {
+            row.total_tokens += tokens_in.unwrap_or(0) + tokens_out.unwrap_or(0);
+            row.effort_events += 1;
+        }
+        // `costed: false` is an unknown cost, never a free attempt (N-T47);
+        // rows written before the flag existed are costed when they carry one.
+        let costed = event
+            .data
+            .get("costed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if let (true, Some(cost)) = (
+            costed,
+            event
+                .data
+                .get("estimated_cost_usd")
+                .and_then(|v| v.as_f64()),
+        ) {
+            row.total_cost_usd += cost;
+            row.costed += 1;
+        }
+    }
+
+    /// Aggregate one `agent.dispatched` / `outcome.classified` /
+    /// `effort.recorded` event under the bead-correlated dispatch dimensions
+    /// (port of the former `compute_stats` loop body).
+    fn observe_correlated(&mut self, event: &crate::telemetry::TelemetryEvent) {
+        match event.event_type.as_str() {
+            "agent.dispatched" => {
+                let bead_id = match event.bead_id.as_ref() {
+                    Some(b) => b.as_ref().to_string(),
+                    None => return,
+                };
+                let key = match self.dimension {
+                    StatsDimension::TemplateVersion => event
+                        .data
+                        .get("template_version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    StatsDimension::TaskType => event
+                        .data
+                        .get("template_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    StatsDimension::Worker => event.worker_id.clone(),
+                    // observe() never routes attempt dimensions here.
+                    StatsDimension::Adapter
+                    | StatsDimension::Outcome
+                    | StatsDimension::Model
+                    | StatsDimension::RequestedModel
+                    | StatsDimension::Workspace => return,
+                };
+                self.bead_key.insert(bead_id, key.clone());
+                let row = self.rows.entry(key.clone()).or_insert_with(|| StatsRow {
+                    key: key.clone(),
+                    ..Default::default()
+                });
+                row.beads += 1;
+            }
+
+            "outcome.classified" => {
+                let bead_id = match event.bead_id.as_ref() {
+                    Some(b) => b.as_ref().to_string(),
+                    None => return,
+                };
+                if let Some(key) = self.bead_key.get(&bead_id) {
+                    if let Some(row) = self.rows.get_mut(key) {
+                        match event.data.get("outcome").and_then(|v| v.as_str()) {
+                            Some("Success") => row.pass += 1,
+                            Some("Failure") => row.fail += 1,
+                            Some("Timeout") => row.timeout += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            "effort.recorded" => {
+                let bead_id = match event.bead_id.as_ref() {
+                    Some(b) => b.as_ref().to_string(),
+                    None => return,
+                };
+                if let Some(key) = self.bead_key.get(&bead_id) {
+                    if let Some(row) = self.rows.get_mut(key) {
+                        let tokens_in = event
+                            .data
+                            .get("tokens_in")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let tokens_out = event
+                            .data
+                            .get("tokens_out")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        row.total_tokens += tokens_in + tokens_out;
+                        if let Some(cost) = event
+                            .data
+                            .get("estimated_cost_usd")
+                            .and_then(|v| v.as_f64())
+                        {
+                            row.total_cost_usd += cost;
+                            row.costed += 1;
+                        }
+                        row.effort_events += 1;
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    /// Take the aggregated rows and the archive counters.
+    pub fn into_parts(self) -> (Vec<StatsRow>, ArchiveStats) {
+        (self.rows.into_values().collect(), self.archive)
+    }
+}
+
+/// Count archive handoffs without changing the grouping semantics of the
+/// regular stats dimensions. These events are deliberately independent of
+/// `attempt.resolved`: a failed handoff still needs to be visible.
+pub fn compute_archive_stats(events: &[crate::telemetry::TelemetryEvent]) -> ArchiveStats {
+    let mut acc = StatsAccumulator::new(StatsDimension::Outcome);
+    for event in events {
+        acc.observe(event);
+    }
+    acc.into_parts().1
 }
 
 impl StatsRow {
@@ -1086,102 +1328,11 @@ pub fn compute_stats(
         return compute_attempt_stats(events, dimension);
     }
 
-    use std::collections::HashMap;
-
-    // bead_id → dimension key (populated from agent.dispatched events)
-    let mut bead_key: HashMap<String, String> = HashMap::new();
-    let mut rows: BTreeMap<String, StatsRow> = BTreeMap::new();
-
+    let mut acc = StatsAccumulator::new(dimension);
     for event in events {
-        match event.event_type.as_str() {
-            "agent.dispatched" => {
-                let bead_id = match event.bead_id.as_ref() {
-                    Some(b) => b.as_ref().to_string(),
-                    None => continue,
-                };
-                let key = match dimension {
-                    StatsDimension::TemplateVersion => event
-                        .data
-                        .get("template_version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    StatsDimension::TaskType => event
-                        .data
-                        .get("template_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    StatsDimension::Worker => event.worker_id.clone(),
-                    // Attempt dimensions never reach this loop — compute_stats
-                    // routes them to compute_attempt_stats before it.
-                    StatsDimension::Adapter
-                    | StatsDimension::Outcome
-                    | StatsDimension::Model
-                    | StatsDimension::RequestedModel
-                    | StatsDimension::Workspace => continue,
-                };
-                bead_key.insert(bead_id, key.clone());
-                let row = rows.entry(key.clone()).or_insert_with(|| StatsRow {
-                    key: key.clone(),
-                    ..Default::default()
-                });
-                row.beads += 1;
-            }
-
-            "outcome.classified" => {
-                let bead_id = match event.bead_id.as_ref() {
-                    Some(b) => b.as_ref().to_string(),
-                    None => continue,
-                };
-                if let Some(key) = bead_key.get(&bead_id) {
-                    if let Some(row) = rows.get_mut(key) {
-                        match event.data.get("outcome").and_then(|v| v.as_str()) {
-                            Some("Success") => row.pass += 1,
-                            Some("Failure") => row.fail += 1,
-                            Some("Timeout") => row.timeout += 1,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            "effort.recorded" => {
-                let bead_id = match event.bead_id.as_ref() {
-                    Some(b) => b.as_ref().to_string(),
-                    None => continue,
-                };
-                if let Some(key) = bead_key.get(&bead_id) {
-                    if let Some(row) = rows.get_mut(key) {
-                        let tokens_in = event
-                            .data
-                            .get("tokens_in")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let tokens_out = event
-                            .data
-                            .get("tokens_out")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        row.total_tokens += tokens_in + tokens_out;
-                        if let Some(cost) = event
-                            .data
-                            .get("estimated_cost_usd")
-                            .and_then(|v| v.as_f64())
-                        {
-                            row.total_cost_usd += cost;
-                            row.costed += 1;
-                        }
-                        row.effort_events += 1;
-                    }
-                }
-            }
-
-            _ => {}
-        }
+        acc.observe(event);
     }
-
-    rows.into_values().collect()
+    acc.into_parts().0
 }
 
 /// Aggregate the `attempt.resolved` ledger rows under the `Adapter` or
@@ -1198,109 +1349,11 @@ pub fn compute_attempt_stats(
     events: &[crate::telemetry::TelemetryEvent],
     dimension: StatsDimension,
 ) -> Vec<StatsRow> {
-    let mut rows: BTreeMap<String, StatsRow> = BTreeMap::new();
-
+    let mut acc = StatsAccumulator::new(dimension);
     for event in events {
-        if event.event_type != "attempt.resolved" {
-            continue;
-        }
-        // ADR-030 decision 5 (N-T52): rows written by tests before state
-        // directories were overridden stay in the files until they age out,
-        // but no consumer reads them.
-        let worker = event
-            .data
-            .get("worker")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let workspace = event
-            .data
-            .get("workspace")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if crate::state_dir::is_fixture_row(worker, workspace) {
-            continue;
-        }
-        let key_field = match dimension {
-            StatsDimension::Adapter => "adapter",
-            StatsDimension::Outcome => "outcome",
-            StatsDimension::Model => "effective_model",
-            StatsDimension::RequestedModel => "requested_model",
-            StatsDimension::Workspace => "workspace",
-            // Only called with the attempt dimensions; the dispatch
-            // dimensions take the bead-correlated path above.
-            StatsDimension::TemplateVersion | StatsDimension::TaskType | StatsDimension::Worker => {
-                continue
-            }
-        };
-        let raw_key = event
-            .data
-            .get(key_field)
-            .or_else(|| {
-                (dimension == StatsDimension::RequestedModel)
-                    .then(|| event.data.get("model"))
-                    .flatten()
-            })
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-        // A workspace is a path; its last component is the readable name.
-        let key = if matches!(dimension, StatsDimension::Workspace) {
-            raw_key
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(raw_key)
-                .to_string()
-        } else {
-            raw_key.to_string()
-        };
-
-        let row = rows.entry(key.clone()).or_insert_with(|| StatsRow {
-            key,
-            ..Default::default()
-        });
-        row.beads += 1;
-        if !crate::evidence_routing::is_authoritative_attempt_row(&event.data) {
-            row.provisional += 1;
-        }
-
-        match event.data.get("outcome").and_then(|v| v.as_str()) {
-            Some("verified_success") => row.pass += 1,
-            Some("work_failure") => row.fail += 1,
-            Some("indeterminate") => row.timeout += 1,
-            Some("infrastructure_failure") => row.infra += 1,
-            Some(crate::attempt_accounting::DECOMPOSED) => row.decomposed += 1,
-            _ => {}
-        }
-
-        let tokens_in = event.data.get("tokens_in").and_then(|v| v.as_u64());
-        let tokens_out = event.data.get("tokens_out").and_then(|v| v.as_u64());
-        // Only rows that reported tokens average them in.
-        if tokens_in.is_some() || tokens_out.is_some() {
-            row.total_tokens += tokens_in.unwrap_or(0) + tokens_out.unwrap_or(0);
-            row.effort_events += 1;
-        }
-        // `costed: false` is an unknown cost, never a free attempt (N-T47);
-        // rows written before the flag existed are costed when they carry one.
-        let costed = event
-            .data
-            .get("costed")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if let (true, Some(cost)) = (
-            costed,
-            event
-                .data
-                .get("estimated_cost_usd")
-                .and_then(|v| v.as_f64()),
-        ) {
-            row.total_cost_usd += cost;
-            row.costed += 1;
-        }
+        acc.observe(event);
     }
-
-    rows.into_values().collect()
+    acc.into_parts().0
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1738,6 +1791,146 @@ mod tests {
                 spooled: 2,
                 archive_failed: 1,
                 bytes_spooled: 384,
+            }
+        );
+    }
+
+    #[test]
+    fn stats_accumulator_matches_slice_functions() {
+        // Adapter rows (attempt ledger path).
+        let attempts = vec![
+            make_tel_event(
+                "attempt.resolved",
+                "needle-alpha",
+                Some("nd-1"),
+                serde_json::json!({
+                    "adapter": "claude", "outcome": "verified_success",
+                    "tokens_in": 10, "tokens_out": 5, "costed": true,
+                    "estimated_cost_usd": 0.02, "worker": "w", "workspace": "/ws"
+                }),
+            ),
+            make_tel_event(
+                "attempt.resolved",
+                "needle-alpha",
+                Some("nd-2"),
+                serde_json::json!({
+                    "adapter": "codex", "outcome": "work_failure",
+                    "worker": "w", "workspace": "/ws"
+                }),
+            ),
+        ];
+        let mut acc = StatsAccumulator::new(StatsDimension::Adapter);
+        for event in &attempts {
+            acc.observe(event);
+        }
+        let (rows, archive) = acc.into_parts();
+        assert_eq!(
+            rows,
+            compute_attempt_stats(&attempts, StatsDimension::Adapter)
+        );
+        assert_eq!(archive, ArchiveStats::default());
+        assert_eq!(rows.iter().map(|r| r.beads).sum::<u64>(), 2);
+
+        // Template rows (bead-correlated path).
+        let dispatched = vec![
+            make_tel_event(
+                "agent.dispatched",
+                "needle-alpha",
+                Some("nd-1"),
+                serde_json::json!({"template_name": "pluck", "template_version": "pluck-v1"}),
+            ),
+            make_tel_event(
+                "outcome.classified",
+                "needle-alpha",
+                Some("nd-1"),
+                serde_json::json!({"outcome": "Success"}),
+            ),
+        ];
+        let mut acc = StatsAccumulator::new(StatsDimension::TemplateVersion);
+        for event in &dispatched {
+            acc.observe(event);
+        }
+        let (rows, _) = acc.into_parts();
+        assert_eq!(
+            rows,
+            compute_stats(&dispatched, StatsDimension::TemplateVersion)
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pass, 1);
+    }
+
+    #[test]
+    fn stats_accumulator_streaming_batches_match_single_pass() {
+        // One attempt-resolved row per file-batch, spread over two log files:
+        // streaming file-by-file must aggregate exactly like one pass over
+        // the concatenation (the per-day additivity the 30-day window check
+        // relies on).
+        let make_row = |bead: &str, adapter: &str, cost: f64| {
+            make_tel_event(
+                "attempt.resolved",
+                "needle-alpha",
+                Some(bead),
+                serde_json::json!({
+                    "adapter": adapter, "outcome": "verified_success",
+                    "tokens_in": 100, "tokens_out": 50, "costed": true,
+                    "estimated_cost_usd": cost, "worker": "w", "workspace": "/ws"
+                }),
+            )
+        };
+        let file_a = vec![
+            make_row("nd-1", "claude", 0.01),
+            make_row("nd-2", "codex", 0.02),
+        ];
+        let file_b = vec![
+            make_row("nd-3", "claude", 0.04),
+            make_row("nd-4", "claude", 0.08),
+        ];
+
+        let mut streamed = StatsAccumulator::new(StatsDimension::Adapter);
+        for event in &file_a {
+            streamed.observe(event);
+        }
+        for event in &file_b {
+            streamed.observe(event);
+        }
+        let (streamed_rows, _) = streamed.into_parts();
+
+        let mut single_pass = StatsAccumulator::new(StatsDimension::Adapter);
+        for event in file_a.iter().chain(&file_b) {
+            single_pass.observe(event);
+        }
+        let (single_rows, _) = single_pass.into_parts();
+
+        assert_eq!(streamed_rows, single_rows);
+        let claude = streamed_rows.iter().find(|r| r.key == "claude").unwrap();
+        assert_eq!(claude.beads, 3);
+        assert_eq!(claude.pass, 3);
+        assert_eq!(claude.total_tokens, 450);
+        assert!((claude.total_cost_usd - 0.13).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stats_accumulator_tracks_archive_counters() {
+        let mut acc = StatsAccumulator::new(StatsDimension::Worker);
+        acc.observe(&make_tel_event(
+            "attempt.spooled",
+            "needle-alpha",
+            None,
+            serde_json::json!({"bundle_bytes": 128}),
+        ));
+        acc.observe(&make_tel_event(
+            "attempt.archive_failed",
+            "needle-alpha",
+            None,
+            serde_json::json!({}),
+        ));
+        let (_, archive) = acc.into_parts();
+        assert_eq!(
+            archive,
+            ArchiveStats {
+                spooled: 1,
+                archive_failed: 1,
+                bytes_spooled: 128,
             }
         );
     }
