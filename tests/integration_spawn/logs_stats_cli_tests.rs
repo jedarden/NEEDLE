@@ -61,6 +61,20 @@ fn seed_log(home: &IsolatedHome, filename: &str, events: &[Value]) {
     }
 }
 
+/// A log filename whose embedded date matches the events it holds.
+///
+/// `telemetry::log_files_in_window` prunes files whose filename date lies
+/// wholly outside the `--since`/`--until` window before any event is read,
+/// and production names each log file for the UTC date its events were
+/// written (`{worker}-{session}-{YYYY-MM-DD}.jsonl`). A fixture that seeds
+/// events at `now` under a months-old static filename is therefore skipped
+/// by the pruner rather than time-filtered — as needle-ci found on
+/// bf88d6bc — so any fixture exercised through a window must derive its
+/// filename date from its own event timestamps.
+fn dated_log_name(prefix: &str, at: DateTime<Utc>) -> String {
+    format!("{prefix}-{}.jsonl", at.format("%Y-%m-%d"))
+}
+
 /// A minimal well-formed telemetry event (all non-optional fields present).
 fn base_event(worker: &str, event_type: &str, at: DateTime<Utc>, data: Value) -> Value {
     json!({
@@ -293,12 +307,12 @@ fn test_logs_since_and_until_bound_the_window() {
     let old = now - Duration::hours(48);
     seed_log(
         &home,
-        "alpha-sess0001-2026-09-01.jsonl",
+        &dated_log_name("alpha-sess0001", old),
         &[base_event("alpha", "worker.started", old, json!({}))],
     );
     seed_log(
         &home,
-        "alpha-sess0002-2026-09-03.jsonl",
+        &dated_log_name("alpha-sess0002", now),
         &[base_event("alpha", "heartbeat", now, json!({}))],
     );
 
@@ -324,18 +338,16 @@ fn test_logs_since_and_until_bound_the_window() {
 fn test_logs_since_accepts_absolute_timestamps() {
     let home = IsolatedHome::new();
     let now = Utc::now();
+    let old = now - Duration::hours(48);
     seed_log(
         &home,
-        "alpha-sess0001-2026-09-03.jsonl",
-        &[
-            base_event(
-                "alpha",
-                "worker.started",
-                now - Duration::hours(48),
-                json!({}),
-            ),
-            base_event("alpha", "heartbeat", now, json!({})),
-        ],
+        &dated_log_name("alpha-sess0001", old),
+        &[base_event("alpha", "worker.started", old, json!({}))],
+    );
+    seed_log(
+        &home,
+        &dated_log_name("alpha-sess0002", now),
+        &[base_event("alpha", "heartbeat", now, json!({}))],
     );
 
     // Absolute RFC 3339 timestamps bound the same window the relative
@@ -490,7 +502,7 @@ fn test_stats_since_excludes_out_of_window_beads() {
     let two_days_ago = Utc::now() - Duration::hours(48);
     seed_log(
         &home,
-        "stats-stale-2026-09-01.jsonl",
+        &dated_log_name("stats-stale", two_days_ago),
         &[
             dispatch_event("alpha", "needle-old", "pluck-v2", two_days_ago),
             outcome_event("alpha", "needle-old", "Success", two_days_ago),
