@@ -136,7 +136,7 @@ that up in the routing table (`bead-routes.json`, installed to
 | Situation | What `bead` does |
 |---|---|
 | no routes file | pure pass-through (`exec` of the real binary) |
-| HOME without any bead-route setup (an isolated HOME) | the account home supplies the real binary and the table: unrouted repos pass through, routed repos are refused, exit 78 |
+| HOME without any bead-route setup (an isolated HOME) | the account home supplies the real binary and the table: unrouted repos pass through, routed repos are refused, exit 78, except `--version`, `--help` and `capabilities`, which open no store |
 | unparseable routes file | refuses **every** call, exit 78 |
 | unrouted repo, or no workspace | pass-through |
 | authority host, authority path | pass-through, full access |

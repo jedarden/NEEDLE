@@ -655,8 +655,18 @@ class RouterTests(Fixture):
             result = self.run_isolated(["create", "--title", "x"], cwd, self.isolated_home(host=host))
             self.assertEqual(result.returncode, 78, (host, result.stderr))
             self.assertIn(b"isolated HOME", result.stderr)
+        env = self.isolated_home()
+        for args in (["list"], ["--version", "list"], ["-h", "close", "x"], ["--no-auto-flush"], []):
+            self.assertEqual(self.run_isolated(args, self.lab_clone, env).returncode, 78, args)
         self.assertEqual(read_log(self.client_log), [])
         self.assertEqual(read_log(self.auth_log), [])
+        self.assertEqual(read_log(self.ssh_log), [])
+
+    def test_isolated_home_answers_questions_about_the_binary_anywhere(self):
+        env = self.isolated_home()
+        for args in (["--version"], ["-V"], ["capabilities", "--profile", "native-v1"]):
+            result = self.run_isolated(args, self.lab_clone, env)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
         self.assertEqual(read_log(self.ssh_log), [])
 
     def test_isolated_home_fails_closed_on_a_broken_account_table(self):

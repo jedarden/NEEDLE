@@ -22,7 +22,7 @@ Routing (routes file, default ~/.config/bead-route/routes.json):
   HOME without any bead-route setup (an isolated HOME, as `needle upgrade`
   gives its canary)     the account home supplies the real bead and the table;
                         unrouted workspaces pass through, routed ones are
-                        refused, exit 78
+                        refused, exit 78 (--version and capabilities answer)
 
 There is deliberately no disable switch: a routed repo never falls back to a
 local store. An unreachable authority is exit 75, never a local run.
@@ -686,6 +686,14 @@ def run_remote(argv, path, start, client_host, route, cwd):
     return status
 
 
+def asks_about_the_binary(argv):
+    """--version, --help or capabilities: answered without opening any store."""
+    index = _skip_globals_and_meta(argv, 0)
+    if index >= len(argv):
+        return any(token in META_FLAGS for token in argv)
+    return argv[index] == "capabilities"
+
+
 def exec_without_setup(argv):
     """HOME holds no routes file: pass through, as before an install.
 
@@ -693,14 +701,15 @@ def exec_without_setup(argv):
     well route repos (needle-94770e69: every release canary died here with 127).
     The account home then supplies the binary, and its table still decides: a
     routed repo is refused, never routed to its live store and never run against
-    a local one.
+    a local one. Only questions about the binary itself are answered there: the
+    canary is started from the NEEDLE checkout and asks for the version first.
     """
     home = None if resolve_real() else account_home()
     if home is None:
         return exec_local(argv)
     config = os.path.join(home, ".config", "bead-route")
     routes = load_routes(os.path.join(config, "routes.json"))
-    if routes:
+    if routes and not asks_about_the_binary(argv):
         try:
             workspace = find_workspace(os.getcwd())
         except OSError:
