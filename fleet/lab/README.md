@@ -136,6 +136,7 @@ that up in the routing table (`bead-routes.json`, installed to
 | Situation | What `bead` does |
 |---|---|
 | no routes file | pure pass-through (`exec` of the real binary) |
+| HOME without any bead-route setup (an isolated HOME) | the account home supplies the real binary and the table: unrouted repos pass through, routed repos are refused, exit 78 |
 | unparseable routes file | refuses **every** call, exit 78 |
 | unrouted repo, or no workspace | pass-through |
 | authority host, authority path | pass-through, full access |
@@ -146,6 +147,8 @@ that up in the routing table (`bead-routes.json`, installed to
 The real binary comes from `host.json`'s `real_bead`, then
 `~/.local/lib/bead-route/bead-real`, then `~/.cargo/bin/bead`. The router
 never resolves to itself. If none is usable, it exits 127.
+`needle upgrade` runs its canary under an isolated HOME, so there the same
+three places are looked up in the account's own home (needle-94770e69).
 
 The client allowlist covers what NEEDLE runs (`src/bead_store/backend.rs`,
 the `capabilities --profile native-v1` and `--version` probes, and

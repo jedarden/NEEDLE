@@ -19,6 +19,10 @@ Routing (routes file, default ~/.config/bead-route/routes.json):
   listed client         request shipped over ssh to the authority's router
                         (serve mode); the client allowlist applies
   any other host        refused, exit 78
+  HOME without any bead-route setup (an isolated HOME, as `needle upgrade`
+  gives its canary)     the account home supplies the real bead and the table;
+                        unrouted workspaces pass through, routed ones are
+                        refused, exit 78
 
 There is deliberately no disable switch: a routed repo never falls back to a
 local store. An unreachable authority is exit 75, never a local run.
@@ -128,6 +132,20 @@ class CommandRefused(Exception):
 # --- configuration -----------------------------------------------------------
 def _home():
     return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def account_home():
+    """This account's own home when HOME points elsewhere, else None."""
+    path = os.environ.get("BEAD_ROUTE_ACCOUNT_HOME")
+    if not path:
+        import pwd
+        try:
+            path = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            return None
+    if not os.path.isabs(path) or os.path.realpath(path) == os.path.realpath(_home()):
+        return None
+    return path
 
 
 def routes_path():
@@ -419,24 +437,29 @@ def _is_router_file(path):
     return head.startswith(b"#!") and MARKER.encode() in head
 
 
-def real_candidates():
-    candidates = [os.environ.get("BEAD_ROUTE_REAL")]
+def home_candidates(home, host_config):
+    candidates = []
     try:
-        with open(host_config_path(), "rb") as handle:
+        with open(host_config, "rb") as handle:
             config = json.loads(handle.read().decode("utf-8"))
         if isinstance(config, dict) and isinstance(config.get("real_bead"), str):
             candidates.append(config["real_bead"])
     except (OSError, ValueError):
         pass
-    candidates.append(os.path.join(_home(), ".local", "lib", "bead-route", "bead-real"))
-    candidates.append(os.path.join(_home(), ".cargo", "bin", "bead"))
+    candidates.append(os.path.join(home, ".local", "lib", "bead-route", "bead-real"))
+    candidates.append(os.path.join(home, ".cargo", "bin", "bead"))
     return candidates
 
 
-def resolve_real():
+def real_candidates():
+    return [os.environ.get("BEAD_ROUTE_REAL")] + home_candidates(
+        _home(), host_config_path())
+
+
+def resolve_real(candidates=None):
     """First usable real bead binary; never the router itself."""
     me = os.path.realpath(os.path.abspath(__file__))
-    for candidate in real_candidates():
+    for candidate in real_candidates() if candidates is None else candidates:
         if not candidate or not os.path.isabs(candidate):
             continue
         resolved = os.path.realpath(candidate)
@@ -450,8 +473,8 @@ def resolve_real():
     return None
 
 
-def exec_local(argv, cwd=None):
-    real = resolve_real()
+def exec_local(argv, cwd=None, real=None):
+    real = real or resolve_real()
     if real is None:
         raise Refusal(
             "bead-route: no real bead binary found (checked host.json real_bead, "
@@ -663,8 +686,39 @@ def run_remote(argv, path, start, client_host, route, cwd):
     return status
 
 
+def exec_without_setup(argv):
+    """HOME holds no routes file: pass through, as before an install.
+
+    When HOME has no real bead either, it is an isolated HOME on a host that may
+    well route repos (needle-94770e69: every release canary died here with 127).
+    The account home then supplies the binary, and its table still decides: a
+    routed repo is refused, never routed to its live store and never run against
+    a local one.
+    """
+    home = None if resolve_real() else account_home()
+    if home is None:
+        return exec_local(argv)
+    config = os.path.join(home, ".config", "bead-route")
+    routes = load_routes(os.path.join(config, "routes.json"))
+    if routes:
+        try:
+            workspace = find_workspace(os.getcwd())
+        except OSError:
+            workspace = None
+        origin = workspace_origin(workspace) if workspace else None
+        if origin in routes:
+            raise Refusal(
+                "bead-route: %s is a routed repo, but HOME (%s) has no bead-route "
+                "setup; refusing to use its store from an isolated HOME"
+                % (origin, _home()))
+    return exec_local(argv, real=resolve_real(
+        home_candidates(home, os.path.join(config, "host.json"))))
+
+
 def route_call(argv):
     routes = load_routes(routes_path())
+    if routes is None:
+        return exec_without_setup(argv)
     if not routes:
         return exec_local(argv)
     try:
