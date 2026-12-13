@@ -39,6 +39,7 @@ mod policy_doctor;
 pub mod proposals;
 #[cfg(test)]
 mod reconciliation_tests;
+mod stats_log_candidates;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // NATO alphabet for worker identifiers
@@ -5091,8 +5092,8 @@ fn cmd_stats(
         StatsBy::Workspace => StatsDimension::Workspace,
     };
 
-    // Prune by filename date before opening anything.
-    let mut files = telemetry::log_files_in_window(&log_dir, since_dt, until_dt)?;
+    // Prune supported dated directories and filenames before opening logs.
+    let mut files = stats_log_candidates::in_window(&log_dir, since_dt, until_dt)?;
     let window_files = files.len();
     if let Some(cap) = max_files {
         files.truncate(cap);
