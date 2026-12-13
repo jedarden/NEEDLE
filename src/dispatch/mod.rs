@@ -1282,6 +1282,38 @@ pub fn load_adapters(
     Ok(adapters)
 }
 
+/// Reapply the worker's degraded-provider timeout extension to fresh YAML.
+fn extend_dispatch_timeout(adapter: &mut AgentAdapter, global_timeout_secs: u64) {
+    const FACTOR: u64 = 2;
+    match adapter.timeout_policy() {
+        TimeoutPolicy::Legacy => {
+            let base = if adapter.timeout_secs == 0 {
+                global_timeout_secs
+            } else {
+                adapter.timeout_secs
+            };
+            adapter.timeout_secs = base.saturating_mul(FACTOR);
+        }
+        TimeoutPolicy::New {
+            idle_enabled,
+            hard_enabled,
+        } => {
+            if idle_enabled {
+                adapter.idle_timeout_secs = adapter.idle_timeout_secs.saturating_mul(FACTOR);
+            }
+            if hard_enabled {
+                adapter.hard_timeout_secs = adapter.hard_timeout_secs.saturating_mul(FACTOR);
+            }
+        }
+        TimeoutPolicy::Global => {
+            let extended = global_timeout_secs.saturating_mul(FACTOR);
+            if extended > 0 {
+                adapter.timeout_secs = extended;
+            }
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Dispatcher
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1471,6 +1503,9 @@ impl<'a> SpawnAuthority<'a> {
 /// Executes agent processes for claimed beads.
 pub struct Dispatcher {
     adapters: HashMap<String, AgentAdapter>,
+    /// Re-read adapter files at dispatch so a long-running worker sees edits
+    /// without requiring a change to `agent.adapters_dir`.
+    adapters_dir: Option<PathBuf>,
     telemetry: Telemetry,
     global_timeout_secs: u64,
     /// Host-level fallback-gate default used when the target workspace does
@@ -1509,6 +1544,7 @@ impl Dispatcher {
 
         Ok(Dispatcher {
             adapters,
+            adapters_dir: Some(config.agent.adapters_dir.clone()),
             telemetry,
             global_timeout_secs: config.agent.timeout,
             fallback_gate_default: config.validation.fallback_gate,
@@ -1529,6 +1565,7 @@ impl Dispatcher {
     ) -> Self {
         Dispatcher {
             adapters,
+            adapters_dir: None,
             telemetry,
             global_timeout_secs,
             fallback_gate_default: true,
@@ -1549,6 +1586,39 @@ impl Dispatcher {
     /// List all loaded adapter names.
     pub fn adapter_names(&self) -> Vec<&str> {
         self.adapters.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// Resolve the selected adapter again immediately before dispatch. The
+    /// worker holds a clone selected earlier in the cycle, so a YAML edit can
+    /// otherwise leave that clone stale for the lifetime of the process.
+    fn adapter_for_dispatch(&self, selected: &AgentAdapter) -> Result<AgentAdapter> {
+        let Some(dir) = self.adapters_dir.as_deref() else {
+            return Ok(selected.clone());
+        };
+        let Some(initial) = self.adapters.get(&selected.name) else {
+            return Ok(selected.clone());
+        };
+
+        let mut current = load_adapters(dir, &builtin_adapters())?
+            .remove(&selected.name)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "adapter '{}' is no longer available in {}",
+                    selected.name,
+                    dir.display()
+                )
+            })?;
+
+        // The worker can extend timeout fields on its selected clone when the
+        // provider is degraded. Preserve that per-attempt decision while using
+        // the latest YAML values as the base for the extension.
+        if selected.timeout_secs != initial.timeout_secs
+            || selected.idle_timeout_secs != initial.idle_timeout_secs
+            || selected.hard_timeout_secs != initial.hard_timeout_secs
+        {
+            extend_dispatch_timeout(&mut current, self.global_timeout_secs);
+        }
+        Ok(current)
     }
 
     /// Set the bead store for atomic claim verification.
@@ -1807,6 +1877,9 @@ impl Dispatcher {
         authority: SpawnAuthority<'_>,
         max_turns: Option<u64>,
     ) -> Result<ExecutionResult> {
+        let resolved_adapter = self.adapter_for_dispatch(adapter)?;
+        let adapter = &resolved_adapter;
+        tracing::Span::current().record("gen_ai.system", adapter.gen_ai_system());
         if let Some(context) = authority.claim_context() {
             if let Some(attempt_id) = context.attempt_id() {
                 if attempt_id.is_empty() {
@@ -5204,6 +5277,78 @@ output_transform: "needle-transform-custom"
         assert_eq!(adapter.agent_cli, "claude-custom");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_adapter_uses_yaml_edited_after_dispatcher_creation() {
+        use super::context_propagation::{
+            captured_identity, probe_prompt, ProbeStore, CAPTURED_REVISION, CONTEXT_WORKER,
+        };
+
+        let workspace = tempfile::Builder::new()
+            .prefix("needle-adapter-reload-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let adapters_dir = workspace.path().join("adapters");
+        std::fs::create_dir(&adapters_dir).unwrap();
+        let path = adapters_dir.join("reload-agent.yaml");
+        std::fs::write(
+            &path,
+            "name: reload-agent\nagent_cli: test\ninvoke_template: 'echo before'\ntimeout_secs: 7\n",
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.agent.adapters_dir = adapters_dir;
+        let dispatcher = Dispatcher::new(
+            &config,
+            Telemetry::with_sink(
+                CONTEXT_WORKER.to_string(),
+                crate::telemetry::test_utils::MemorySink::new().0,
+            ),
+        )
+        .unwrap();
+        let selected = dispatcher.adapter("reload-agent").unwrap().clone();
+        let store = Arc::new(ProbeStore::claimed_by(CONTEXT_WORKER, CAPTURED_REVISION, 2));
+        let context = DispatchContext::new(
+            ResolvedStoreContext::new(store, workspace.path().to_path_buf()),
+            captured_identity(),
+        );
+        let bead_id = BeadId::from("needle-adapter-reload");
+        let prompt = probe_prompt();
+        assert_eq!(
+            dispatcher
+                .dispatch_with_context(&bead_id, &prompt, &selected, workspace.path(), &context)
+                .await
+                .unwrap()
+                .stdout
+                .trim(),
+            "before"
+        );
+
+        std::fs::write(
+            &path,
+            "name: reload-agent\nagent_cli: test\ninvoke_template: 'echo after'\ntimeout_secs: 9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            dispatcher
+                .dispatch_with_context(&bead_id, &prompt, &selected, workspace.path(), &context)
+                .await
+                .unwrap()
+                .stdout
+                .trim(),
+            "after"
+        );
+        assert_eq!(selected.invoke_template, "echo before");
+
+        let mut degraded_selection = selected;
+        degraded_selection.timeout_secs = 14;
+        let current = dispatcher
+            .adapter_for_dispatch(&degraded_selection)
+            .unwrap();
+        assert_eq!(current.invoke_template, "echo after");
+        assert_eq!(current.timeout_secs, 18);
     }
 
     // ── Temp file ──
