@@ -11,6 +11,7 @@
 //!
 //! Depends on: `types`.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -7143,10 +7144,123 @@ pub fn parse_until(input: &str) -> Result<DateTime<Utc>> {
     parse_since(input)
 }
 
+/// Extract the UTC date embedded in a telemetry log filename.
+///
+/// Log files are named `{worker_id}-{session_id}-{date}.jsonl` with `{date}`
+/// as `%Y-%m-%d`, and multi-part files append a `-NNN` suffix before the
+/// extension. Returns the embedded date, or `None` when the filename does
+/// not carry a parseable one — such files are never pruned by date.
+fn log_file_date(path: &Path) -> Option<chrono::NaiveDate> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl")?;
+    // Drop a trailing `-NNN` part-file suffix before the date. A calendar
+    // date never ends in a three-digit segment, so only part files match.
+    let stem = match stem.rsplit_once('-') {
+        Some((rest, part)) if part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => stem,
+    };
+    // The date is the trailing `-YYYY-MM-DD`.
+    let date_start = stem.len().checked_sub(10)?;
+    let window = stem.get(date_start..)?;
+    if !window.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
+    if stem.as_bytes().get(date_start.checked_sub(1)?) != Some(&b'-') {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(window, "%Y-%m-%d").ok()
+}
+
+/// List the `*.jsonl` files under `log_dir` whose filename date can overlap
+/// the `since`/`until` window, sorted by path.
+///
+/// Log filenames embed their UTC date (see [`log_file_date`]), so a file
+/// whose whole day lies outside the window is pruned before it is opened.
+/// On a log root with months of history this is what keeps a time-bounded
+/// read proportional to the window instead of the whole directory. Files
+/// without a parseable filename date are always kept.
+pub fn log_files_in_window(
+    log_dir: &Path,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    if !log_dir.is_dir() {
+        return Ok(paths);
+    }
+    let entries = std::fs::read_dir(log_dir)
+        .with_context(|| format!("cannot read log directory: {}", log_dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Some(date) = log_file_date(&path) {
+            // Every event in the file falls on `date` (UTC), so skip it only
+            // when the whole day is provably outside the window.
+            if let Some(cutoff) = since {
+                if cutoff.date_naive() > date {
+                    continue;
+                }
+            }
+            if let Some(ceiling) = until {
+                if ceiling.date_naive() < date {
+                    continue;
+                }
+            }
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Stream the time-filtered events of one JSONL log file through `sink`.
+///
+/// Lines are read incrementally (never the whole file at once) and each
+/// parsed event is handed to `sink` before the next line is read, so a
+/// caller can aggregate without retaining the window's events. Malformed
+/// lines are skipped, and events outside `since`/`until` are filtered —
+/// the same per-line semantics as [`read_logs`].
+pub fn stream_log_file(
+    path: &Path,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    mut sink: impl FnMut(TelemetryEvent),
+) -> Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("cannot read log file: {}", path.display()))?;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.with_context(|| format!("cannot read log file: {}", path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: TelemetryEvent = match serde_json::from_str(&line) {
+            Ok(e) => e,
+            Err(_) => continue, // Skip malformed lines
+        };
+        if let Some(ref cutoff) = since {
+            if event.timestamp < *cutoff {
+                continue;
+            }
+        }
+        if let Some(ref ceiling) = until {
+            if event.timestamp > *ceiling {
+                continue;
+            }
+        }
+        sink(event);
+    }
+    Ok(())
+}
+
 /// Read and parse JSONL log files from a directory.
 ///
-/// Returns events sorted by timestamp. Optionally filters by `since`, `until`,
-/// and a [`LogsFilter`] predicate set.
+/// Only files whose filename date can overlap the window are opened, and
+/// each file is streamed line by line. Returns events sorted by timestamp.
+/// Optionally filters by `since`, `until`, and a [`LogsFilter`] predicate
+/// set.
 pub fn read_logs(
     log_dir: &Path,
     since: Option<DateTime<Utc>>,
@@ -7155,46 +7269,15 @@ pub fn read_logs(
 ) -> Result<Vec<TelemetryEvent>> {
     let mut events = Vec::new();
 
-    if !log_dir.is_dir() {
-        return Ok(events);
-    }
-
-    let entries = std::fs::read_dir(log_dir)
-        .with_context(|| format!("cannot read log directory: {}", log_dir.display()))?;
-
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let contents = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read log file: {}", path.display()))?;
-        for line in contents.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: TelemetryEvent = match serde_json::from_str(line) {
-                Ok(e) => e,
-                Err(_) => continue, // Skip malformed lines
-            };
-            if let Some(ref cutoff) = since {
-                if event.timestamp < *cutoff {
-                    continue;
-                }
-            }
-            if let Some(ref ceiling) = until {
-                if event.timestamp > *ceiling {
-                    continue;
-                }
-            }
+    for path in log_files_in_window(log_dir, since, until)? {
+        stream_log_file(&path, since, until, |event| {
             if let Some(f) = filter {
                 if !f.matches(&event) {
-                    continue;
+                    return;
                 }
             }
             events.push(event);
-        }
+        })?;
     }
 
     events.sort_by_key(|a| a.timestamp);
@@ -9898,6 +9981,132 @@ mod tests {
         // until 1 hour ago — only the 2h-old event should be included
         let until = Utc::now() - chrono::Duration::hours(1);
         let events = read_logs(&dir, None, Some(until), None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build one JSONL line carrying a single event at `ts`.
+    fn window_test_line(ts: &str, sequence: u64) -> String {
+        let event = TelemetryEvent {
+            timestamp: ts.parse().unwrap(),
+            event_type: "bead.claim.succeeded".to_string(),
+            worker_id: "alpha".to_string(),
+            session_id: "aabb0011".to_string(),
+            sequence,
+            bead_id: None,
+            workspace: None,
+            data: serde_json::json!({}),
+            duration_ms: None,
+            trace_id: None,
+            span_id: None,
+            attempt_id: None,
+        };
+        serde_json::to_string(&event).unwrap()
+    }
+
+    #[test]
+    fn log_file_date_parses_sink_layouts() {
+        let parse = |name: &str| log_file_date(Path::new(name));
+        assert_eq!(
+            parse("alpha-aabb0011-2026-10-20.jsonl"),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 20)
+        );
+        // Part files carry the date before the -NNN suffix.
+        assert_eq!(
+            parse("alpha-aabb0011-2026-10-20-007.jsonl"),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 20)
+        );
+        // Session IDs are hex and may contain digits; the trailing
+        // YYYY-MM-DD segment still wins.
+        assert_eq!(
+            parse("test-worker-00d82388-2026-09-30.jsonl"),
+            chrono::NaiveDate::from_ymd_opt(2026, 9, 30)
+        );
+        // Undated names and invalid dates are never pruned.
+        assert_eq!(parse("undated.jsonl"), None);
+        assert_eq!(parse("alpha-aabb0011.jsonl"), None);
+        assert_eq!(parse("alpha-aabb0011-2026-13-40.jsonl"), None);
+        assert_eq!(parse("alpha-aabb0011-2026-10-2.jsonl"), None);
+    }
+
+    #[test]
+    fn log_files_in_window_prunes_by_filename_date() {
+        let dir = std::env::temp_dir().join("needle-test-logs-window-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (name, ts, seq) in [
+            ("alpha-aabb0011-2026-10-20.jsonl", "2026-10-20T12:00:00Z", 0),
+            (
+                "alpha-aabb0011-2026-10-20-001.jsonl",
+                "2026-10-20T13:00:00Z",
+                1,
+            ),
+            ("alpha-aabb0011-2026-10-01.jsonl", "2026-10-01T12:00:00Z", 2),
+            ("alpha-aabb0011-2026-11-15.jsonl", "2026-11-15T12:00:00Z", 3),
+            ("undated.jsonl", "2026-10-22T12:00:00Z", 4),
+        ] {
+            std::fs::write(dir.join(name), format!("{}\n", window_test_line(ts, seq))).unwrap();
+        }
+
+        let since: DateTime<Utc> = "2026-10-15T00:00:00Z".parse().unwrap();
+        let until: DateTime<Utc> = "2026-10-25T00:00:00Z".parse().unwrap();
+        let files = log_files_in_window(&dir, Some(since), Some(until)).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        // Days entirely outside the window are pruned; the undated file and
+        // both in-window files stay. Sorted by path: `-001` sorts before `.`.
+        assert_eq!(
+            names,
+            [
+                "alpha-aabb0011-2026-10-20-001.jsonl",
+                "alpha-aabb0011-2026-10-20.jsonl",
+                "undated.jsonl"
+            ]
+        );
+
+        // read_logs over the same window returns only the in-window events,
+        // including events the per-line since/until filter drops from kept
+        // files (the undated file's event is inside the window here).
+        let events = read_logs(&dir, Some(since), Some(until), None).unwrap();
+        assert_eq!(events.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_logs_never_opens_files_outside_window() {
+        let dir = std::env::temp_dir().join("needle-test-logs-never-open");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("alpha-aabb0011-2026-10-20.jsonl"),
+            format!("{}\n", window_test_line("2026-10-20T12:00:00Z", 0)),
+        )
+        .unwrap();
+        let outside = dir.join("alpha-aabb0011-2026-09-01.jsonl");
+        std::fs::write(
+            &outside,
+            format!("{}\n", window_test_line("2026-09-01T12:00:00Z", 1)),
+        )
+        .unwrap();
+        // Make the outside-window file unreadable: if the pruner still opened
+        // it, read_logs would fail with a permission error instead of
+        // returning the in-window event.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let since: DateTime<Utc> = "2026-10-15T00:00:00Z".parse().unwrap();
+        let result = read_logs(&dir, Some(since), None, None);
+
+        // Restore before cleanup regardless of outcome.
+        let _ = std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644));
+        let events = result.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].sequence, 0);
 

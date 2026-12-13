@@ -530,6 +530,10 @@ pub enum CliCommand {
         #[arg(long)]
         until: Option<String>,
 
+        /// Stop after reading this many log files (triage on huge log roots).
+        #[arg(long, value_name = "N")]
+        max_files: Option<usize>,
+
         /// Output format.
         #[arg(long, value_enum, default_value = "table")]
         format: ListFormat,
@@ -854,8 +858,9 @@ pub fn run() -> Result<()> {
             by,
             since,
             until,
+            max_files,
             format,
-        } => cmd_stats(by, since, until, format),
+        } => cmd_stats(by, since, until, max_files, format),
         CliCommand::Supervise { workspace } => cmd_supervise(workspace),
         CliCommand::CiReconcile { workspace, once } => cmd_ci_reconcile(workspace, once),
         CliCommand::Audit {
@@ -5051,13 +5056,20 @@ fn cmd_status(
 }
 
 /// `needle stats` — show outcome statistics from telemetry logs.
+///
+/// Streams the window's log files event-by-event into a
+/// [`crate::stats::StatsAccumulator`]: events are aggregated as they are
+/// read and never retained, so peak memory is the aggregation state (one
+/// row per group) rather than the window. Files whose filename date lies
+/// entirely outside `--since`/`--until` are never opened.
 fn cmd_stats(
     by: StatsBy,
     since: Option<String>,
     until: Option<String>,
+    max_files: Option<usize>,
     format: ListFormat,
 ) -> Result<()> {
-    use crate::stats::{compute_archive_stats, compute_stats, StatsDimension};
+    use crate::stats::{StatsAccumulator, StatsDimension};
 
     let config = ConfigLoader::load_global()?;
     let log_dir = crate::state_dir::logs_dir_for(
@@ -5067,8 +5079,6 @@ fn cmd_stats(
 
     let since_dt = since.as_deref().map(telemetry::parse_since).transpose()?;
     let until_dt = until.as_deref().map(telemetry::parse_until).transpose()?;
-    let events = telemetry::read_logs(&log_dir, since_dt, until_dt, None)?;
-    let archive_stats = compute_archive_stats(&events);
 
     let dimension = match by {
         StatsBy::TemplateVersion => StatsDimension::TemplateVersion,
@@ -5081,7 +5091,31 @@ fn cmd_stats(
         StatsBy::Workspace => StatsDimension::Workspace,
     };
 
-    let mut rows = compute_stats(&events, dimension);
+    // Prune by filename date before opening anything.
+    let mut files = telemetry::log_files_in_window(&log_dir, since_dt, until_dt)?;
+    let window_files = files.len();
+    if let Some(cap) = max_files {
+        files.truncate(cap);
+    }
+    // Progress goes to stderr: stdout stays machine-readable in --format json.
+    eprintln!(
+        "needle stats: reading {} of {} log file(s) in window",
+        files.len(),
+        window_files
+    );
+
+    let mut acc = StatsAccumulator::new(dimension);
+    let progress_every = files.len().div_ceil(4).max(1);
+    for (idx, path) in files.iter().enumerate() {
+        telemetry::stream_log_file(path, since_dt, until_dt, |event| {
+            acc.observe(&event);
+        })?;
+        if (idx + 1) % progress_every == 0 {
+            eprintln!("needle stats: {}/{} log files read", idx + 1, files.len());
+        }
+    }
+    let (mut rows, archive_stats) = acc.into_parts();
+
     // Sort by beads descending so most active groups appear first.
     rows.sort_by(|a, b| b.beads.cmp(&a.beads).then(a.key.cmp(&b.key)));
 
