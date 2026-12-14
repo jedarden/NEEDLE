@@ -197,7 +197,7 @@ run install -m 644 "$SRC_DIR/fleet-policy.env" "$HOME/.config/needle/fleet-polic
 run install -d "$HOME/.local/bin" "$HOME/.local/lib/needle-checkpoint"
 run install -m 755 "$SRC_DIR/bin/needle-checkpoint-unwedge" "$HOME/.local/bin/needle-checkpoint-unwedge"
 run install -m 755 "$SRC_DIR/../ex44/needle-release-upgrade" "$HOME/.local/bin/needle-release-upgrade"
-for helper in commit-checkpoint.sh checkpoint-publish.sh; do
+for helper in commit-checkpoint.sh checkpoint-publish.sh checkpoint-set-v2.py; do
     run install -m 755 "$SRC_DIR/../../scripts/$helper" "$HOME/.local/lib/needle-checkpoint/$helper"
 done
 for publisher in needle-checkpoint-unwedge needle-checkpoint-unwedge-beadrs needle-checkpoint-unwedge-fleet; do

@@ -27,6 +27,16 @@ publication is necessary.
 The commit helper also accepts `--workspace PATH` so one centrally installed
 publisher can safely publish checkpoints from several repositories.
 
+### set-v2 checkpoints
+
+bead-rs 0.3 writes a manifest plus many small files under `set/` instead of one
+full copy per generation. `scripts/checkpoint-set-v2.py` verifies every file both
+roots name and lists the exact paths to commit. Old monolithic `objects/` are
+retired at most 400 MB per commit (`NEEDLE_CHECKPOINT_RETIRE_BYTES`), and never
+together with a large first publication, so Forgejo's secret scan finishes inside
+its time limit. Until 2026-12-14 the publisher rejected set-v2, which left 60
+repositories uncommitted and NEEDLE's tree at 6.6 GB.
+
 To include checkpoint state in an intentional source commit, stage it through
 the helper and stage the source paths precisely:
 

@@ -72,6 +72,51 @@ DEBOUNCE_SECONDS="${NEEDLE_CHECKPOINT_COMMIT_DEBOUNCE_SECONDS:-900}"
 DEBOUNCE_STATE_DIR="${NEEDLE_HOME:-$HOME/.needle}/checkpoint-commit-state"
 DEBOUNCE_MARKER="$DEBOUNCE_STATE_DIR/$(printf '%s' "$REPO_ROOT" | cksum | awk '{print $1}')"
 
+debounced() {
+    local last now elapsed
+    [[ "$FORCE" != true && -f "$DEBOUNCE_MARKER" ]] || return 1
+    last="$(cat "$DEBOUNCE_MARKER" 2>/dev/null || echo 0)"
+    now="$(date +%s)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    elapsed=$((now - last))
+    ((elapsed >= 0 && elapsed < DEBOUNCE_SECONDS)) || return 1
+    echo "CHECKPOINT_COMMIT_SKIPPED_DEBOUNCE: last standalone checkpoint commit for this repo was ${elapsed}s ago (< ${DEBOUNCE_SECONDS}s)."
+    echo "Checkpoint changes remain durable and uncommitted for the next publication."
+}
+
+# set-v2 checkpoints (bead-rs 0.3) are many small files under set/, so their
+# exact path list comes from the manifests instead of two root objects.
+if [[ "$(jq -r '.active_root.path // empty' "$CHECKPOINT_DIR/current.json")" == set/* ]]; then
+    PLAN="$(mktemp)"
+    trap 'rm -f -- "$PLAN"' EXIT
+    "$SCRIPT_DIR/checkpoint-set-v2.py" > "$PLAN" || exit 1
+    if [[ ! -s "$PLAN" ]]; then
+        echo "CHECKPOINT_COMMIT_NOOP: no publishable checkpoint changes"
+        exit 0
+    fi
+    if debounced; then exit 0; fi
+    # Register new files so --only can name them. Retired paths may already
+    # be gone from the index; --only still removes them from HEAD.
+    while IFS= read -r -d '' path; do
+        [[ ! -f "$path" ]] || printf '%s\0' "$path"
+    done < "$PLAN" | git add --pathspec-from-file=- --pathspec-file-nul
+    # --only would re-add a retired object still on disk. While the previous
+    # root is monolithic it is the one object still in use.
+    PREVIOUS_OBJECT="$(jq -r '.active_root.path' "$CHECKPOINT_DIR/previous.json")"
+    while IFS= read -r -d '' path; do
+        if [[ "$path" == "$CHECKPOINT_RELATIVE"/objects/* \
+            && "$path" != "$CHECKPOINT_RELATIVE/$PREVIOUS_OBJECT" ]]; then
+            rm -f -- "$path"
+        fi
+    done < "$PLAN"
+    git -c user.email=github@jedarden.com -c user.name=jedarden commit --only \
+        -m "$COMMIT_MSG" --pathspec-from-file="$PLAN" --pathspec-file-nul
+    mkdir -p "$DEBOUNCE_STATE_DIR" 2>/dev/null || true
+    date +%s > "$DEBOUNCE_MARKER" 2>/dev/null || true
+    echo "Checkpoint publication committed; unrelated staged and unstaged changes remain untouched."
+    exit 0
+fi
+
 CHECKPOINT_STATUS="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- "$CHECKPOINT_RELATIVE")"
 if [[ -z "$CHECKPOINT_STATUS" ]]; then
     echo "CHECKPOINT_COMMIT_NOOP: checkpoint is already committed"
@@ -138,18 +183,7 @@ if [[ -z "$TARGET_STATUS" ]]; then
     exit 0
 fi
 
-if [[ "$FORCE" != true && -f "$DEBOUNCE_MARKER" ]]; then
-    LAST_COMMIT_EPOCH="$(cat "$DEBOUNCE_MARKER" 2>/dev/null || echo 0)"
-    NOW_EPOCH="$(date +%s)"
-    if [[ "$LAST_COMMIT_EPOCH" =~ ^[0-9]+$ ]]; then
-        ELAPSED=$((NOW_EPOCH - LAST_COMMIT_EPOCH))
-        if ((ELAPSED >= 0 && ELAPSED < DEBOUNCE_SECONDS)); then
-            echo "CHECKPOINT_COMMIT_SKIPPED_DEBOUNCE: last standalone checkpoint commit for this repo was ${ELAPSED}s ago (< ${DEBOUNCE_SECONDS}s)."
-            echo "Checkpoint changes remain durable and uncommitted for the next publication."
-            exit 0
-        fi
-    fi
-fi
+if debounced; then exit 0; fi
 
 # This validates both pointer schemas, root hashes, and the forensic view
 # before pruning stale objects. It stages roots, pointers, and stale tracked

@@ -15,6 +15,7 @@ set -euo pipefail
 readonly CHECKPOINT_DIR=".beads/checkpoint"
 readonly CURRENT_POINTER="$CHECKPOINT_DIR/current.json"
 readonly PREVIOUS_POINTER="$CHECKPOINT_DIR/previous.json"
+readonly SET_V2_PLANNER="$(cd "$(dirname "$0")" && pwd)/checkpoint-set-v2.py"
 readonly SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 die() {
@@ -61,7 +62,9 @@ try:
 except (KeyError, TypeError, json.JSONDecodeError) as error:
     raise SystemExit(f"invalid checkpoint pointer: {error}")
 
-if not isinstance(path, str) or not re.fullmatch(r"objects/[0-9a-f]+\.jsonl", path):
+if not isinstance(path, str) or not re.fullmatch(
+    r"objects/[0-9a-f]+\.jsonl|set/manifest-gen-[0-9a-f]+\.json", path
+):
     raise SystemExit(f"invalid active_root path: {path!r}")
 if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
     raise SystemExit(f"invalid active_root sha256: {digest!r}")
@@ -149,6 +152,28 @@ stage_checkpoint() {
     previous_value="$(pointer_value "$PREVIOUS_POINTER")"
     verify_working_root "current.json" "$current_value"
     verify_working_root "previous.json" "$previous_value"
+
+    # set-v2: the planner verifies every referenced file and names the paths.
+    if [[ "$current_value" == set/* ]]; then
+        local plan path
+        plan="$(mktemp)"
+        "$SET_V2_PLANNER" > "$plan" || { rm -f -- "$plan"; die "checkpoint set is not publishable"; }
+        while IFS= read -r -d '' path; do
+            if [[ "$path" == "$CHECKPOINT_DIR/objects/"* \
+                && "$path" != "$CHECKPOINT_DIR/${previous_value%%$'\t'*}" ]]; then
+                git rm -q --cached --ignore-unmatch -- "$path"
+            elif [[ -f "$path" ]]; then
+                git add -- "$path"
+            else
+                git rm -q --cached --ignore-unmatch -- "$path"
+            fi
+        done < "$plan"
+        rm -f -- "$plan"
+        verify_index
+        printf 'checkpoint-publish: staged current=%s previous=%s\n' \
+            "${current_value%%$'\t'*}" "${previous_value%%$'\t'*}"
+        return 0
+    fi
 
     local current_root="$CHECKPOINT_DIR/${current_value%%$'\t'*}"
     local previous_root="$CHECKPOINT_DIR/${previous_value%%$'\t'*}"

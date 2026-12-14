@@ -150,7 +150,7 @@ install_if_changed 755 "$SRC_DIR/needle-release-upgrade" "$NEEDLE_HOST_HOME/.loc
 # converge, the cadence drop-ins apply only where a publication unit already
 # exists; enabling the units themselves stays a per-host decision.
 install_if_changed 755 "$SRC_DIR/../lab/bin/needle-checkpoint-unwedge" "$NEEDLE_HOST_HOME/.local/bin/needle-checkpoint-unwedge"
-for helper in commit-checkpoint.sh checkpoint-publish.sh; do
+for helper in commit-checkpoint.sh checkpoint-publish.sh checkpoint-set-v2.py; do
     install_if_changed 755 "$SRC_DIR/../../scripts/$helper" "$NEEDLE_HOST_HOME/.local/lib/needle-checkpoint/$helper"
 done
 for publisher in needle-checkpoint-unwedge needle-checkpoint-unwedge-beadrs needle-checkpoint-unwedge-fleet; do
