@@ -269,20 +269,17 @@ Remediation, in three layers:
    scope, so an orphaned cargo invocation is reaped by systemd after 4h
    instead of never (the SIGIL orphans had run 14-24 days).
 
-Fleet size: **8 workers** (`workers.tsv`), against the 2026-09-09 right-size
-of the 15-unit fleet down to 7 — one workspace family each, ~1 core per worker
-against the 7-core slice, start-staggered 15s → 165s.
+Fleet size: **6 workers** (`workers.tsv`), one workspace family each, against
+the 7-core slice, start-staggered 15s to 150s.
 
-`lab-glm-loom` is the deliberate eighth worker, originally introduced as
-`lab-codex-loom` (needle-f14e1ec3, 2026-10-02). On 2026-10-11,
-needle-16368f14 reassigned that inactive slot to prepaid GLM-5.3-Flash and
-renamed its identity to match the provider; the old Codex unit is disabled.
-It is pinned to the lab-owned LOOM development queue and replaces the temporary
-duplicate `lab-codex-tgplat` slot without increasing fleet size or the 7-core
-slice. LOOM's production runtime and release control remain on their existing
-hosts. The slot drops the average to ~0.875 cores/worker against the same
-7-core slice, so it must be reassigned or retired rather than duplicated when
-queue ownership changes again.
+On 2026-12-13 two rows were removed because their repositories are archived on
+Forgejo and refuse every push: `lab-tgplat` (`tradegraph-platform`, deprecated
+2026-10-25 in favour of `jedarden/tradegraph`) and `lab-glm-loom` (LOOM,
+retired 2026-11-30). `lab-tgplat` had been masked since 2026-10-24, but its row
+stayed here, so needle-4164f30e read the mask as drift and started the unit
+again; it made commits for ten hours that it could not push and closed nothing.
+When a repository is archived, remove its row in the same change. Before
+unmasking a unit, check `archived` and `description` on the Forgejo repository.
 
 The lab Flash adapter has an 80-turn ceiling (needle-16368f14, 2026-10-11).
 The first `lab-glm-loom` dispatch, `loom-b9a3a285`, exhausted the former
@@ -305,14 +302,6 @@ Compare verified closures per worker-hour after the switch; restore the GLM
 adapter in `workers.tsv` if the alternate route performs worse. The running
 instance picks up the adapter only after its current claim finishes and the
 unit is restarted.
-
-On 2026-09-23, the idle `lab-needle` slot was reassigned to `lab-tgplat` to
-move one build-heavy `tradegraph-platform` route off codinghome without adding
-an eighth lab worker or raising the 7-core slice quota. The retired slot had no
-active child and its local NEEDLE checkout had no initialized bead database;
-codinghome already retains three NEEDLE-homed workers. The replacement remains
-pinned (`explore=false`) so lab capacity cannot wander into browser-driving or
-other host-incompatible repositories.
 
 ## 2026-09-10 orphan cleanup record
 
