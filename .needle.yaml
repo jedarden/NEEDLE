@@ -40,10 +40,6 @@ strands:
     lock_ttl_secs: 600
     db_check_interval: 50
     idle_timeout: 120
-  explore:
-    enabled: true
-    workspaces: []
-    workspace_root: /home/coding/
   knot:
     alert_destination: null
     alert_cooldown_minutes: 60
