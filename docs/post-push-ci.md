@@ -177,7 +177,9 @@ The gate requires `needle doctor` to exit zero and contain no `[FAIL]` rows,
 and requires the created bead to appear with `status: "closed"`. Its failure
 is a normal `needle-ci` failure and blocks a release from appearing healthy.
 The `noop` fixture is stored in
-[`examples/adapters/noop.yaml`](../examples/adapters/noop.yaml).
+[`examples/adapters/noop.yaml`](../examples/adapters/noop.yaml). It cites
+`scripts/definition-of-done.sh` as its evidence, so the gate commits a small one
+to the fixture repository first.
 
 The template is deployed by ArgoCD application
 `ci-ns-ardenone-cluster` (ardenone-manager), from

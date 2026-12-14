@@ -797,10 +797,13 @@ if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-back
   # data and spawn a dispatch the matrix must never see). The stable phase
   # marker is the bead's own claimed state: reads of an open record are
   # establishment (selection, pre-claim status, retries) and never advance
-  # the phase; the first read that returns a claimed record is the claim
-  # path's own post-update confirmation, and the SECOND claimed read is the
-  # post-establishment dispatch verification. Inject from the second claimed
-  # read onward — keyed to the phase transition, not to a call budget.
+  # the phase. The claimed-phase sequence is structural, not a call budget:
+  # claim confirmation (post-update show), the fencing-token cache fetch,
+  # and the ClaimHandle fetch are the three establishment reads; the FOURTH
+  # claimed read is the pre-spawn dispatch verification, and injection
+  # starts there (needle-e310b1ba). Load varies how many open-state reads
+  # precede the claim — never how many claimed reads the establishment
+  # path makes.
   raw=$("$native" "$@") || raw=""
   printf '%s\n' "$raw" > "$PWD/.needle-claim-show-raw"
   claimed=0
@@ -818,7 +821,7 @@ if [ "${1:-}" = "show" ] && [ "$mode" != "success" ] && [ "$mode" != "wrong-back
   fi
   trace "claimed=$count raw_len=${#raw}" "$*"
 
-  if [ "$count" -ge 2 ]; then
+  if [ "$count" -ge 4 ]; then
     case "$mode" in
       issue-not-found)
         printf '%s\n' 'issue not found' >&2

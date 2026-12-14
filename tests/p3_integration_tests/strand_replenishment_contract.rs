@@ -167,6 +167,14 @@ fn write_readme(workspace: &Path) -> Result<()> {
         workspace.join("README.md"),
         "# Fixture\n\nThe documentation intentionally leaves one implementation gap.\n",
     )?;
+    // Weave calls the model only when the workspace offers a ranked source
+    // (needle-21c5e0a3). `.git` is an empty directory here, so there are no
+    // recent changes; the plan is the admissible source.
+    fs::create_dir_all(workspace.join("docs/plan"))?;
+    fs::write(
+        workspace.join("docs/plan/plan.md"),
+        "# Fixture plan\n\nThe replenishment gap is still to be built.\n",
+    )?;
     Ok(())
 }
 

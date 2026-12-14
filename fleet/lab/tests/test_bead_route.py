@@ -209,6 +209,8 @@ class Fixture(unittest.TestCase):
             "BEAD_ROUTE_REAL": self.client_fake,
             "BEAD_ROUTE_SSH": self.ssh_stub,
             "BEAD_ROUTE_HOST_CONFIG": os.path.join(self.base, "client-home", "absent.json"),
+            # Never this machine's own home: the tests must not see the live host.
+            "BEAD_ROUTE_ACCOUNT_HOME": os.path.join(self.base, "client-home"),
             "XDG_RUNTIME_DIR": self.client_runtime,
         }
         env.update(extra)
@@ -619,6 +621,69 @@ class RouterTests(Fixture):
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.decode().strip(), "bead 0.3.0-client-fake")
+
+    def isolated_home(self, routes=True, host="lab"):
+        """Env of a caller whose HOME is empty on a host that has bead-route."""
+        account = os.path.join(self.base, "account-home")
+        config = os.path.join(account, ".config", "bead-route")
+        os.makedirs(config, exist_ok=True)
+        with open(os.path.join(config, "host.json"), "w") as handle:
+            json.dump({"real_bead": self.client_fake}, handle)
+        if routes:
+            shutil.copy(self.routes, os.path.join(config, "routes.json"))
+        empty = os.path.join(self.base, "empty-home")
+        os.makedirs(empty, exist_ok=True)
+        return {"HOME": empty, "PATH": BASE_PATH, "BEAD_ROUTE_HOST": host,
+                "BEAD_ROUTE_ACCOUNT_HOME": account, "BEAD_ROUTE_SSH": self.ssh_stub}
+
+    def run_isolated(self, args, cwd, env):
+        return subprocess.run([ROUTER] + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60)
+
+    def test_isolated_home_finds_the_real_bead_for_unrouted_work(self):
+        for routes in (True, False):
+            env = self.isolated_home(routes)
+            for cwd in (self.unrouted, self.plain):
+                result = self.run_isolated(["--version"], cwd, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"bead 0.3.0-client-fake\n")
+        self.assertEqual(read_log(self.ssh_log), [])
+
+    def test_isolated_home_never_touches_a_routed_store(self):
+        for host, cwd in (("lab", self.lab_clone), ("codinghome", self.auth_clone),
+                          ("codinghome", self.other_clone), ("gmktec", self.lab_clone)):
+            result = self.run_isolated(["create", "--title", "x"], cwd, self.isolated_home(host=host))
+            self.assertEqual(result.returncode, 78, (host, result.stderr))
+            self.assertIn(b"isolated HOME", result.stderr)
+        env = self.isolated_home()
+        for args in (["list"], ["--version", "list"], ["-h", "close", "x"], ["--no-auto-flush"], []):
+            self.assertEqual(self.run_isolated(args, self.lab_clone, env).returncode, 78, args)
+        self.assertEqual(read_log(self.client_log), [])
+        self.assertEqual(read_log(self.auth_log), [])
+        self.assertEqual(read_log(self.ssh_log), [])
+
+    def test_isolated_home_answers_questions_about_the_binary_anywhere(self):
+        env = self.isolated_home()
+        for args in (["--version"], ["-V"], ["capabilities", "--profile", "native-v1"]):
+            result = self.run_isolated(args, self.lab_clone, env)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+        self.assertEqual(read_log(self.ssh_log), [])
+
+    def test_isolated_home_fails_closed_on_a_broken_account_table(self):
+        env = self.isolated_home()
+        with open(os.path.join(env["BEAD_ROUTE_ACCOUNT_HOME"], ".config", "bead-route",
+                               "routes.json"), "w") as handle:
+            handle.write("{")
+        self.assertEqual(self.run_isolated(["list"], self.unrouted, env).returncode, 78)
+        self.assertEqual(read_log(self.client_log), [])
+
+    def test_a_home_with_its_own_bead_ignores_the_account_home(self):
+        env = self.isolated_home()
+        own = os.path.join(env["HOME"], ".cargo", "bin")
+        os.makedirs(own)
+        shutil.copy(self.auth_fake, os.path.join(own, "bead"))
+        result = self.run_isolated(["--version"], self.plain, env)
+        self.assertEqual(result.stdout, b"bead 0.3.0-fake\n")
 
     def test_role_query_reports_each_role(self):
         cases = [

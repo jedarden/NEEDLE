@@ -217,6 +217,38 @@ fn create_test_workspace(prefix: &str) -> Result<TempDir> {
     Ok(dir)
 }
 
+/// Commit `path` and then delete it, so a `missing_artifact` citation of it is
+/// a dated defect inside Weave's recent-change window (needle-21c5e0a3).
+fn commit_then_remove(workspace: &Path, path: &str) -> Result<()> {
+    let git = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("git")
+            .current_dir(workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=needle-test"])
+            .args(["-c", "user.email=needle@example.test"])
+            .args(args)
+            .output()
+            .context("failed to run git")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    let file = workspace.join(path);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&file, "fn original() {}\n")?;
+    git(&["init", "-q"])?;
+    git(&["add", path])?;
+    git(&["commit", "-qm", "add fixture source", "--", path])?;
+    fs::remove_file(&file)?;
+    git(&["commit", "-qm", "remove fixture source", "--", path])
+}
+
 /// Create a bead in the test workspace and return its ID.
 fn create_bead(workspace: &Path, title: &str) -> Result<BeadId> {
     let output = bead_command(workspace)
@@ -354,6 +386,8 @@ async fn weave_creates_beads_from_agent_response() {
         "# Test Project\n\nA sample project for gap analysis testing.\n",
     )
     .unwrap();
+
+    commit_then_remove(workspace.path(), "src/missing.rs").unwrap();
 
     let config = WeaveConfig {
         enabled: true,
