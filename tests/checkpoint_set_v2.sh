@@ -82,6 +82,25 @@ publish >/dev/null
 publish >/dev/null
 [[ "$(tracked objects)" == 0 ]] || fail "retirement never resumed"
 
+# Newer stores write no combined view, and may keep a fixed-name tail.
+rm -- "$C/forensic.jsonl"
+publish >/dev/null
+[[ "$(tracked forensic.jsonl)" == 0 ]] || fail "removed view still committed"
+printf 'tail\n' > "$C/set/tail.jsonl"
+python3 - <<'PY'
+import hashlib, json, pathlib
+root = pathlib.Path(".beads/checkpoint")
+pointer = json.loads((root / "current.json").read_text())
+manifest = root / pointer["active_root"]["path"]
+body = json.loads(manifest.read_text())
+body["tail"] = {"path": "set/tail.jsonl", "sha256": hashlib.sha256(b"tail\n").hexdigest()}
+manifest.write_text(json.dumps(body))
+pointer["active_root"]["sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+(root / "current.json").write_text(json.dumps(pointer))
+PY
+publish >/dev/null
+[[ "$(tracked set/tail.jsonl)" == 1 ]] || fail "tail missing from the commit"
+
 # Damage and unsafe paths publish nothing.
 before="$(git rev-parse HEAD)"
 generation five current.json good

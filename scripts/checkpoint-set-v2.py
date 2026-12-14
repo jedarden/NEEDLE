@@ -22,7 +22,7 @@ RETIRE_BYTES = int(os.environ.get("NEEDLE_CHECKPOINT_RETIRE_BYTES", 400_000_000)
 # every new file with every removed one, so a big addition goes out alone.
 MAX_ADDS_WITH_RETIREMENT = 50
 ROOT = re.compile(r"(objects/[0-9a-f]+\.jsonl|set/manifest-gen-[0-9a-f]+\.json)")
-SET_FILE = re.compile(r"set/(shard|seg|rec)/[0-9a-f]{64}\.jsonl")
+SET_FILE = re.compile(r"set/(?:(?:shard|seg|rec)/[0-9a-f]{64}|tail)\.jsonl")
 
 
 def fail(message):
@@ -57,7 +57,7 @@ def references(value):
 
 
 def main():
-    wanted = {"current.json", "previous.json", "forensic.jsonl"}
+    wanted = {"current.json", "previous.json"}
     for name in ("current.json", "previous.json"):
         try:
             root = json.loads(Path(DIR, name).read_text())["active_root"]
@@ -72,15 +72,19 @@ def main():
             for member, member_digest in references(json.loads(data)):
                 if not SET_FILE.fullmatch(member):
                     fail(f"unexpected path in {path}: {member}")
-                verified(member, member_digest)
+                # The fixed-name tail is rewritten in place, so it matches only
+                # the current root. bead-rs allows the same for previous.json.
+                if member != "set/tail.jsonl" or name == "current.json":
+                    verified(member, member_digest)
                 wanted.add(member)
     # Oversize records are named from inside shards. bead-rs removes the ones
     # it no longer uses, so whatever is on disk belongs to a live root.
     for record in Path(DIR, "set/rec").glob("*.jsonl"):
         verified(f"set/rec/{record.name}", record.stem)
         wanted.add(f"set/rec/{record.name}")
-    if not Path(DIR, "forensic.jsonl").is_file():
-        fail("Missing checkpoint view: forensic.jsonl")
+    # The combined view is optional: newer stores do not write it.
+    if Path(DIR, "forensic.jsonl").is_file():
+        wanted.add("forensic.jsonl")
 
     head = {}
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0:
@@ -101,7 +105,8 @@ def main():
     # use; old monolithic objects are ours to retire.
     stale = sorted(
         p for p in head if p not in wanted
-        and (p.startswith("objects/") or (p.startswith("set/") and not Path(DIR, p).exists()))
+        and (p.startswith("objects/")
+             or ((p.startswith("set/") or p == "forensic.jsonl") and not Path(DIR, p).exists()))
     )
     retired, total = [], 0
     if sum(n not in head for n in changed) <= MAX_ADDS_WITH_RETIREMENT:
