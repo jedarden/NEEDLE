@@ -873,6 +873,45 @@ pub(crate) mod test_env {
         "NEEDLE_ADMISSION_HEARTBEAT_SECS",
     ];
 
+    /// Point `PATH` at `value` while keeping `git` and `sh` resolvable.
+    ///
+    /// Tests hide bead CLIs by rewriting `PATH`, but [`isolate_env`] cannot
+    /// protect readers that do not take the lock: any concurrently running
+    /// test that spawns `git` failed with `NotFound` whenever `PATH` was
+    /// empty (needle-60e88bbc). The caller must hold the env lock.
+    pub(crate) fn set_path(value: impl AsRef<std::ffi::OsStr>) {
+        let dirs = std::env::split_paths(value.as_ref())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .chain([base_tools_dir().to_path_buf()]);
+        let joined = std::env::join_paths(dirs).expect("test PATH entry contains a separator");
+        std::env::set_var("PATH", joined);
+    }
+
+    /// A process-lifetime directory holding only `git` and `sh` symlinks,
+    /// resolved from the `PATH` in effect at first use (under the env lock).
+    fn base_tools_dir() -> &'static std::path::Path {
+        use std::sync::OnceLock;
+        static TOOLS: OnceLock<tempfile::TempDir> = OnceLock::new();
+        TOOLS
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().expect("failed to create test tools dir");
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                for tool in ["git", "sh"] {
+                    let found = std::env::split_paths(&path)
+                        .map(|entry| entry.join(tool))
+                        .find(|candidate| candidate.is_file())
+                        .unwrap_or_else(|| panic!("{tool} not found on PATH"));
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(found, dir.path().join(tool))
+                        .expect("failed to link test tool");
+                    #[cfg(not(unix))]
+                    std::fs::copy(found, dir.path().join(tool)).expect("failed to copy test tool");
+                }
+                dir
+            })
+            .path()
+    }
+
     /// Restores every guarded variable to its captured value when dropped,
     /// and only then releases the lock.
     ///

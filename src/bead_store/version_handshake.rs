@@ -528,7 +528,7 @@ mod tests {
     fn legacy_workspace_without_bf_binary_warns_migration_guidance() {
         let _env = crate::util::test_env::isolate_env();
         let empty = tempfile::tempdir().unwrap();
-        std::env::set_var("PATH", empty.path());
+        crate::util::test_env::set_path(empty.path());
         std::env::set_var("HOME", empty.path());
 
         let captured = CapturedLogs::default();

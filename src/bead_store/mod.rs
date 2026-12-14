@@ -911,6 +911,18 @@ where
     spawn_with_etxtbsy_retry(spawn_fn, max_attempts, backoff_ms).await
 }
 
+/// Delay before retry number `attempt + 1`: `base_ms * 2^attempt`, ±25% jitter
+/// so concurrent retriers do not synchronize.
+fn jittered_backoff_ms<R: rand::Rng>(base_ms: u64, attempt: u32, rng: &mut R) -> u64 {
+    const JITTER_PERCENT: f64 = 0.25;
+    let exponential_delay = base_ms * (1 << attempt);
+    let jitter_range = (exponential_delay as f64 * JITTER_PERCENT) as u64;
+    let jitter = rng.gen_range(0..=jitter_range * 2);
+    exponential_delay
+        .saturating_add(jitter)
+        .saturating_sub(jitter_range)
+}
+
 /// Retry wrapper for subprocess spawns with exponential backoff for ETXTBSY (errno 26).
 ///
 /// This variant uses **exponential backoff** with jitter, making it more suitable for
@@ -982,10 +994,7 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = std::io::Result<T>>,
 {
-    use rand::Rng;
-
     const ETXTBSY_ERRNO: i32 = 26;
-    const JITTER_PERCENT: f64 = 0.25; // ±25% jitter
 
     let mut last_err = None;
     let mut rng = rand::thread_rng();
@@ -1008,15 +1017,7 @@ where
             Err(e) if e.raw_os_error() == Some(ETXTBSY_ERRNO) && attempt + 1 < max_attempts => {
                 last_err = Some(e);
 
-                // Calculate exponential backoff: base_ms * 2^attempt
-                let exponential_delay = base_ms * (1 << attempt);
-
-                // Add jitter to prevent synchronization
-                let jitter_range = (exponential_delay as f64 * JITTER_PERCENT) as u64;
-                let jitter = rng.gen_range(0..=jitter_range * 2);
-                let delay = exponential_delay
-                    .saturating_add(jitter)
-                    .saturating_sub(jitter_range);
+                let delay = jittered_backoff_ms(base_ms, attempt, &mut rng);
 
                 warn!(
                     "Retry attempt {}/{max_attempts} for 'spawn_with_etxtbsy_retry_exponential' due to ETXTBSY",
@@ -1166,10 +1167,7 @@ pub fn spawn_with_etxtbsy_retry_sync_exponential<F, T>(
 where
     F: Fn() -> std::io::Result<T>,
 {
-    use rand::Rng;
-
     const ETXTBSY_ERRNO: i32 = 26;
-    const JITTER_PERCENT: f64 = 0.25; // ±25% jitter
 
     let mut last_err = None;
     let mut rng = rand::thread_rng();
@@ -1192,15 +1190,7 @@ where
             Err(e) if e.raw_os_error() == Some(ETXTBSY_ERRNO) && attempt + 1 < max_attempts => {
                 last_err = Some(e);
 
-                // Calculate exponential backoff: base_ms * 2^attempt
-                let exponential_delay = base_ms * (1 << attempt);
-
-                // Add jitter to prevent synchronization
-                let jitter_range = (exponential_delay as f64 * JITTER_PERCENT) as u64;
-                let jitter = rng.gen_range(0..=jitter_range * 2);
-                let delay = exponential_delay
-                    .saturating_add(jitter)
-                    .saturating_sub(jitter_range);
+                let delay = jittered_backoff_ms(base_ms, attempt, &mut rng);
 
                 warn!(
                     "Retry attempt {}/{max_attempts} for 'spawn_with_etxtbsy_retry_sync_exponential' due to ETXTBSY",
@@ -3251,11 +3241,6 @@ mod tests {
                 "Elapsed time {} too short (expected >=10ms with jitter)",
                 elapsed.as_millis()
             );
-            assert!(
-                *elapsed < Duration::from_millis(150),
-                "Elapsed time {} too long (expected <150ms with jitter)",
-                elapsed.as_millis()
-            );
         }
     }
 
@@ -3311,11 +3296,6 @@ mod tests {
             assert!(
                 *elapsed >= Duration::from_millis(10),
                 "Elapsed time {} too short (expected >=10ms with jitter)",
-                elapsed.as_millis()
-            );
-            assert!(
-                *elapsed < Duration::from_millis(150),
-                "Elapsed time {} too long (expected <150ms with jitter)",
                 elapsed.as_millis()
             );
         }
@@ -3552,16 +3532,19 @@ mod tests {
             unique_times.len()
         );
 
-        // Verify all times are within expected bounds (60-100ms for 2 retries with jitter)
+        // Upper bounds belong on the computed delay: elapsed time above it
+        // measures host load (138ms failed a 120ms bound, needle-60e88bbc).
+        let mut rng = rand::thread_rng();
+        for _ in 0..1000 {
+            assert!((15..=25).contains(&jittered_backoff_ms(20, 0, &mut rng)));
+            assert!((30..=50).contains(&jittered_backoff_ms(20, 1, &mut rng)));
+        }
+
+        // Verify the retries really slept (at least 15ms + 30ms)
         for elapsed in &elapsed_times {
             assert!(
                 *elapsed >= Duration::from_millis(40),
                 "Jitter delay {}ms should be >= 40ms (lower bound with 2 retries)",
-                elapsed.as_millis()
-            );
-            assert!(
-                *elapsed < Duration::from_millis(120),
-                "Jitter delay {}ms should be < 120ms (upper bound with 2 retries)",
                 elapsed.as_millis()
             );
         }
@@ -3608,21 +3591,11 @@ mod tests {
         let min_expected =
             ((BASE_MS + BASE_MS * 2 + BASE_MS * 4) as f64 * (1.0 - JITTER_PERCENT)) as u64;
 
-        // Maximum total: (25 + 50 + 100) = 175ms
-        let max_expected =
-            ((BASE_MS + BASE_MS * 2 + BASE_MS * 4) as f64 * (1.0 + JITTER_PERCENT)) as u64;
-
         assert!(
             elapsed >= Duration::from_millis(min_expected),
             "Elapsed {}ms should be >= {}ms (minimum with jitter)",
             elapsed.as_millis(),
             min_expected
-        );
-        assert!(
-            elapsed < Duration::from_millis(max_expected + 20), // +20ms for execution overhead
-            "Elapsed {}ms should be < {}ms (maximum with jitter + overhead)",
-            elapsed.as_millis(),
-            max_expected + 20
         );
     }
 
@@ -3658,19 +3631,12 @@ mod tests {
 
         // Single retry: 50ms ± 12.5ms (37.5-62.5ms)
         let min_expected = (BASE_MS as f64 * (1.0 - JITTER_PERCENT)) as u64;
-        let max_expected = (BASE_MS as f64 * (1.0 + JITTER_PERCENT)) as u64;
 
         assert!(
             elapsed >= Duration::from_millis(min_expected),
             "Single retry elapsed {}ms should be >= {}ms",
             elapsed.as_millis(),
             min_expected
-        );
-        assert!(
-            elapsed < Duration::from_millis(max_expected + 10),
-            "Single retry elapsed {}ms should be < {}ms",
-            elapsed.as_millis(),
-            max_expected + 10
         );
     }
 
@@ -3711,19 +3677,12 @@ mod tests {
         let base_sum =
             BASE_MS + BASE_MS * 2 + BASE_MS * 4 + BASE_MS * 8 + BASE_MS * 16 + BASE_MS * 32;
         let min_expected = (base_sum as f64 * (1.0 - JITTER_PERCENT)) as u64;
-        let max_expected = (base_sum as f64 * (1.0 + JITTER_PERCENT)) as u64;
 
         assert!(
             elapsed >= Duration::from_millis(min_expected),
             "Many retries elapsed {}ms should be >= {}ms",
             elapsed.as_millis(),
             min_expected
-        );
-        assert!(
-            elapsed < Duration::from_millis(max_expected + 50),
-            "Many retries elapsed {}ms should be < {}ms",
-            elapsed.as_millis(),
-            max_expected + 50
         );
     }
 

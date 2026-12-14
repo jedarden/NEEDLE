@@ -1401,8 +1401,7 @@ pub(crate) fn isolate_bead_cli_env() -> (crate::util::test_env::EnvGuard, tempfi
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir for test binaries");
 
     // Set PATH to only the temp directory, preventing interference from system CLIs
-    std::env::set_var(
-        "PATH",
+    crate::util::test_env::set_path(
         tmp_dir
             .path()
             .to_str()
@@ -1882,7 +1881,7 @@ mod tests {
 
         // Set HOME to tmp_dir
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -1910,7 +1909,7 @@ mod tests {
 
         // Set HOME to tmp_dir
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -1933,7 +1932,7 @@ mod tests {
         std::env::set_var("HOME", &home);
 
         // Clear PATH to prevent finding system binaries
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -1974,7 +1973,7 @@ mod tests {
 
         // Set HOME to tmp_dir
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -2020,7 +2019,7 @@ mod tests {
 
         // Set environment
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", path_dir.to_str().unwrap());
+        crate::util::test_env::set_path(path_dir.to_str().unwrap());
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -2057,7 +2056,7 @@ mod tests {
         );
 
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", &path_env);
+        crate::util::test_env::set_path(&path_env);
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -2115,7 +2114,7 @@ mod tests {
 
         // Set PATH with both directories
         let path_env = format!("{}:{}", path_bin1.display(), path_bin2.display());
-        std::env::set_var("PATH", &path_env);
+        crate::util::test_env::set_path(&path_env);
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -2141,7 +2140,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Set PATH to completely empty and HOME to an empty temp directory
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2181,7 +2180,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and create empty home (no ~/.local/bin/bead)
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Create /usr/local/cargo/bin/bead (simulating cargo install)
@@ -2226,7 +2225,7 @@ mod tests {
         let nonexistent2 = tmp_dir.path().join("does-not-exist-2");
         let path_env = format!("{}:{}", nonexistent1.display(), nonexistent2.display());
 
-        std::env::set_var("PATH", &path_env);
+        crate::util::test_env::set_path(&path_env);
         std::env::set_var("HOME", &home);
 
         // Create ~/.local/bin/bead as fallback
@@ -2279,11 +2278,12 @@ mod tests {
             let symlink_bead = link_dir.join("bead");
 
             if symlink(&real_bead, &symlink_bead).is_ok() {
-                std::env::set_var("PATH", &link_dir);
-                std::env::set_var(
-                    "PATH",
-                    format!("{}:{}", link_dir.display(), real_bin_dir.display()),
-                );
+                crate::util::test_env::set_path(&link_dir);
+                crate::util::test_env::set_path(format!(
+                    "{}:{}",
+                    link_dir.display(),
+                    real_bin_dir.display()
+                ));
 
                 let config = BeadCliConfig {
                     backend: BeadBackend::Auto,
@@ -2326,7 +2326,7 @@ mod tests {
         make_executable(&bead_bin);
 
         // Set PATH to include bead, HOME to tmp_dir
-        std::env::set_var("PATH", &bin_dir);
+        crate::util::test_env::set_path(&bin_dir);
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2347,7 +2347,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH to prevent finding bead on PATH
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Create ~/.local/bin/bead
@@ -2375,7 +2375,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and create empty home (no ~/.local/bin/bead)
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Create /usr/local/cargo/bin/bead
@@ -2392,7 +2392,7 @@ mod tests {
 
         // Temporarily override /usr/local/cargo/bin/bead for testing
         let _original_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         // This test requires mocking /usr/local/cargo/bin/bead
         // Since we can't actually create files in /usr/local/cargo/bin,
@@ -2412,7 +2412,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and create empty home (no bead anywhere)
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2443,7 +2443,7 @@ mod tests {
         std::fs::write(&bead_bin, "#!/bin/sh\necho test").unwrap();
         make_executable(&bead_bin);
 
-        std::env::set_var("PATH", &bin_dir);
+        crate::util::test_env::set_path(&bin_dir);
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2471,7 +2471,7 @@ mod tests {
         make_executable(&bead_bin);
 
         // Set PATH to include bead, HOME to tmp_dir
-        std::env::set_var("PATH", &bin_dir);
+        crate::util::test_env::set_path(&bin_dir);
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2492,7 +2492,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH to prevent finding bead on PATH
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Create ~/.local/bin/bead
@@ -2520,7 +2520,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and create empty home (no ~/.local/bin/bead)
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2546,7 +2546,7 @@ mod tests {
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and create empty home (no bead anywhere)
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -2903,7 +2903,7 @@ path: ./local/bin/bead
         let home = tmp_dir.path().to_path_buf();
 
         // Empty PATH, no binaries in home
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -3017,7 +3017,7 @@ path: /path with spaces/to/bead
         .unwrap();
 
         // Set PATH to include our temp directory
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml with explicit bead backend
@@ -3046,7 +3046,7 @@ path: /path with spaces/to/bead
         )
         .unwrap();
 
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml with auto backend
@@ -3075,7 +3075,7 @@ path: /path with spaces/to/bead
         std::fs::set_permissions(&br_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
 
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml with auto backend
@@ -3104,7 +3104,7 @@ path: /path with spaces/to/bead
         )
         .unwrap();
 
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // No .needle.yaml file - should auto-detect
@@ -3121,7 +3121,7 @@ path: /path with spaces/to/bead
         let ws_root = tmp_dir.path();
 
         // Empty PATH, no binaries anywhere
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml with auto backend
@@ -3141,7 +3141,7 @@ path: /path with spaces/to/bead
         let tmp_dir = tempfile::tempdir().unwrap();
         let ws_root = tmp_dir.path();
 
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml with invalid backend value
@@ -3161,7 +3161,7 @@ path: /path with spaces/to/bead
         let tmp_dir = tempfile::tempdir().unwrap();
         let ws_root = tmp_dir.path();
 
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", ws_root);
 
         // ADR-021: the removed backend must fail closed with the migration
@@ -3183,7 +3183,7 @@ path: /path with spaces/to/bead
         let tmp_dir = tempfile::tempdir().unwrap();
         let ws_root = tmp_dir.path();
 
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", ws_root);
 
         // The legacy short alias binds the same refused backend.
@@ -3251,7 +3251,7 @@ path: /path with spaces/to/bead
         )
         .unwrap();
 
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml using "bead" alias (not "bead-rs")
@@ -3283,7 +3283,7 @@ path: /path with spaces/to/bead
         )
         .unwrap();
 
-        std::env::set_var("PATH", ws_root);
+        crate::util::test_env::set_path(ws_root);
         std::env::set_var("HOME", ws_root);
 
         // Create .needle.yaml using "br" backend (deprecated, maps to Bead backend)
@@ -3770,7 +3770,7 @@ path: /path/to/./bead
         make_executable(&bead_bin);
 
         // Set PATH to include bead, HOME to tmp_dir (no local binaries)
-        std::env::set_var("PATH", &bin_dir);
+        crate::util::test_env::set_path(&bin_dir);
         std::env::set_var("HOME", &home);
 
         let config = BeadCliConfig {
@@ -3795,7 +3795,7 @@ path: /path/to/./bead
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH to prevent finding bead on PATH
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Create ~/.local/bin/bead
@@ -3830,7 +3830,7 @@ path: /path/to/./bead
         let home = tmp_dir.path().to_path_buf();
 
         // Clear PATH and ensure ~/.local/bin/bead doesn't exist
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
         std::env::set_var("HOME", &home);
 
         // Since we can't actually write to /usr/local/cargo/bin in tests,
@@ -3871,7 +3871,7 @@ path: /path/to/./bead
 
         // Set up environment with no binaries anywhere
         std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", "");
+        crate::util::test_env::set_path("");
 
         let config = BeadCliConfig {
             backend: BeadBackend::Auto,
@@ -17365,21 +17365,19 @@ agent:
     fn test_isolate_bead_cli_env_isolates_path() {
         let (_guard, tmp_dir) = isolate_bead_cli_env();
 
-        // Verify PATH contains only the temp directory
-        let path_var = std::env::var("PATH").expect("PATH should be set");
+        // The temp directory, then the base tools directory: nothing else.
+        let path_var = std::env::var_os("PATH").expect("PATH should be set");
+        let entries: Vec<_> = std::env::split_paths(&path_var).collect();
+        assert_eq!(entries.len(), 2, "unexpected PATH entries: {entries:?}");
+        assert_eq!(entries[0], tmp_dir.path());
 
-        assert!(
-            path_var.contains(tmp_dir.path().to_str().unwrap()),
-            "PATH should contain temp directory"
-        );
-
-        // Verify PATH doesn't contain system directories (it should only have the temp dir)
-        let path_entries: Vec<&str> = path_var.split(':').collect();
-        assert_eq!(
-            path_entries.len(),
-            1,
-            "PATH should contain exactly one entry (the temp dir)"
-        );
+        // No system directory: the second entry holds only git and sh.
+        let mut tools: Vec<_> = std::fs::read_dir(&entries[1])
+            .expect("tools directory is readable")
+            .map(|entry| entry.expect("tools entry is readable").file_name())
+            .collect();
+        tools.sort();
+        assert_eq!(tools, ["git", "sh"]);
     }
 
     #[serial]

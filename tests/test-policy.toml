@@ -889,7 +889,7 @@ owner = "needle-35e6cbe8"
 [[unit_exception]]
 path = "src/bead_store/version_handshake.rs"
 kind = "global-env"
-max_occurrences = 2
+max_occurrences = 1
 owner = "component:bead-store"
 reason = "The ADR-001 legacy-workspace handshake resolves `bf` from the process PATH when no binary is configured, so proving the missing-binary migration guidance requires emptying PATH/HOME under the test_env lock."
 
@@ -926,7 +926,7 @@ reason = "Grandfathered unit-tier debt; replace with an injected boundary."
 [[unit_exception]]
 path = "src/config/mod.rs"
 kind = "global-env"
-max_occurrences = 284
+max_occurrences = 246
 owner = "component:config"
 reason = "Grandfathered unit-tier debt plus two isolated reload-interval environment contracts; replace remaining debt with an injected boundary."
 
@@ -1143,9 +1143,9 @@ reason = "Grandfathered unit-tier debt; replace with an injected boundary."
 [[unit_exception]]
 path = "src/util.rs"
 kind = "global-env"
-max_occurrences = 29
+max_occurrences = 30
 owner = "component:util"
-reason = "23 grandfathered occurrences, plus one deliberate seam: isolate_env_admitted sets NEEDLE_SKIP_LAUNCH_RESOURCE_CHECK while holding the environment lock, which is how a test neutralizes the launch admission gate instead of letting host load decide its result. +5 (needle-2bf4a0de): the config-override guard group is implemented here by necessity — the scrub capture/removal loop, the holder-set sweep in Drop, and the two contracts that pin those behaviors are all raw env::set_var/remove_var calls inside the module that exists to wrap them."
+reason = "23 grandfathered occurrences, plus one deliberate seam: isolate_env_admitted sets NEEDLE_SKIP_LAUNCH_RESOURCE_CHECK while holding the environment lock, which is how a test neutralizes the launch admission gate instead of letting host load decide its result. +5 (needle-2bf4a0de): the config-override guard group is implemented here by necessity — the scrub capture/removal loop, the holder-set sweep in Drop, and the two contracts that pin those behaviors are all raw env::set_var/remove_var calls inside the module that exists to wrap them. +1 (needle-60e88bbc): test_env::set_path is the single raw PATH write that replaces the per-test ones, keeping git/sh resolvable for readers that do not hold the lock."
 
 [[unit_exception]]
 path = "src/util.rs"
