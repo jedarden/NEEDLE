@@ -16841,8 +16841,10 @@ path: null
 
     #[test]
     fn section_hashes_detect_changes() {
+        // `Default` reads HOME, which parallel tests change, so clone instead of
+        // building a second default.
         let config1 = Config::default();
-        let mut config2 = Config::default();
+        let mut config2 = config1.clone();
 
         // Modify agent section
         config2.agent.timeout = 999;
@@ -16868,7 +16870,7 @@ path: null
     #[test]
     fn changed_sections_returns_empty_when_identical() {
         let config1 = Config::default();
-        let config2 = Config::default();
+        let config2 = config1.clone();
 
         let changed = config1.changed_sections(&config2);
         assert!(
@@ -16880,7 +16882,7 @@ path: null
     #[test]
     fn changed_sections_detects_single_section_change() {
         let config1 = Config::default();
-        let mut config2 = Config::default();
+        let mut config2 = config1.clone();
 
         // Modify telemetry section
         config2.telemetry.file_sink.enabled = false;
@@ -16901,7 +16903,7 @@ path: null
     #[test]
     fn changed_sections_detects_multiple_section_changes() {
         let config1 = Config::default();
-        let mut config2 = Config::default();
+        let mut config2 = config1.clone();
 
         // Modify multiple sections
         config2.agent.timeout = 999;
