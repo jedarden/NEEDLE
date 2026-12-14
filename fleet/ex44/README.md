@@ -22,7 +22,7 @@ exploration sample.
 2. **Finish high-leverage blockers first.** Pluck orders pinned candidates by
    open-dependent impact before normal priority/age tie-breakers.
 3. **Fix routing.** `workers.tsv` removes the superseded CLASP route, keeps
-   SEAM and irreversible-command-gate as the home-first routes for their
+   AgentScribe and irreversible-command-gate as the home-first routes for their
    assigned workers, and lets every worker fall back to roaming. This avoids
    idling a pinned worker while eligible work exists elsewhere. The home paths
    in `workers.tsv` are Pluck-first routes, not an Explore allowlist; the fleet

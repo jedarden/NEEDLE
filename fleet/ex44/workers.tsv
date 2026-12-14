@@ -4,7 +4,8 @@
 # needle-4164f30e), so no row may name /home/coding/tradegraph-platform here.
 # The identifiers glm53-tgplat, codex-luna-tgplat-01/-02, glm-roam-22,
 # codex-roam-01/-02 and codex-luna-tradegraph are historical names: they were
-# repointed (needle-182be85c) to unstaffed, quiet, bead-rs homes. The later
+# repointed (needle-182be85c) to unstaffed, quiet, bead-rs homes. glm-seam
+# likewise moved from the archived SEAM to AgentScribe (needle-1155e547). The later
 # GPT-6 comparison (needle-5413ef37) also preserves service identifiers while
 # pairing one GPT-6 and one GPT-5.6 worker on four shorter-work home queues.
 #
@@ -27,7 +28,7 @@ glm53-ibkr	/home/coding/ibkr-mcp	claude-code-glm-5.3	150	true
 glm53-irmcp	/home/coding/investment-research-mcp	claude-code-glm-5.3	165	true
 glm-archivist	/home/coding/agent-archivist	claude-code-glm-5.3	180	true
 glm-archivist-b	/home/coding/agent-archivist	claude-code-glm-5.3	195	true
-glm-seam	/home/coding/SEAM	claude-code-glm-5.3-flash	210	true
+glm-seam	/home/coding/AgentScribe	claude-code-glm-5.3-flash	210	true
 glm-icg	/home/coding/irreversible-command-gate	claude-code-glm-5.3-flash	225	true
 glm-cgraph	/home/coding/claude-governor	claude-code-glm-5.3-flash	240	true
 glm-tgp	/home/coding/claude-print	claude-code-glm-5.3-flash	255	true

@@ -10,9 +10,9 @@ use std::time::Duration;
 /// Configuration for the Tailscale API client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiConfig {
-    /// SEAM endpoint URL for Tailscale key provisioning.
-    /// Example: "https://seam-rs-manager.tail1b1987.ts.net"
-    #[serde(default = "ApiConfig::default_seam_endpoint")]
+    /// Endpoint URL for Tailscale key provisioning. There is no default: SEAM
+    /// has been archived, so requests fail closed unless an endpoint is set.
+    #[serde(default)]
     pub seam_endpoint: String,
 
     /// API key for SEAM authentication (if required).
@@ -32,7 +32,7 @@ pub struct ApiConfig {
 impl Default for ApiConfig {
     fn default() -> Self {
         ApiConfig {
-            seam_endpoint: Self::default_seam_endpoint(),
+            seam_endpoint: String::new(),
             api_key: None,
             timeout_secs: Self::default_timeout(),
             debug: false,
@@ -41,11 +41,6 @@ impl Default for ApiConfig {
 }
 
 impl ApiConfig {
-    fn default_seam_endpoint() -> String {
-        // Default to SEAM's production endpoint
-        "https://seam-rs-manager.tail1b1987.ts.net".to_string()
-    }
-
     fn default_timeout() -> u64 {
         30 // seconds
     }
@@ -272,10 +267,7 @@ mod tests {
     #[test]
     fn test_api_config_defaults() {
         let config = ApiConfig::default();
-        assert_eq!(
-            config.seam_endpoint,
-            "https://seam-rs-manager.tail1b1987.ts.net"
-        );
+        assert!(config.seam_endpoint.is_empty());
         assert_eq!(config.timeout_secs, 30);
         assert!(config.api_key.is_none());
         assert!(!config.debug);
