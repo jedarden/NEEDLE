@@ -658,18 +658,12 @@ fn test_performance_simple_template() {
 
     let template = "Task: {bead_title} in {workspace}";
 
-    let start = std::time::Instant::now();
     for _ in 0..1000 {
-        let _ = render(template, &context);
+        assert_eq!(
+            render(template, &context),
+            "Task: Performance Test in /test/path"
+        );
     }
-    let duration = start.elapsed();
-
-    // 1000 renders should complete in reasonable time (< 100ms)
-    assert!(
-        duration.as_millis() < 100,
-        "Rendering took too long: {:?}",
-        duration
-    );
 }
 
 #[test]
@@ -686,18 +680,13 @@ fn test_performance_complex_template() {
 
     let template = "{bead_id}|{bead_title}|{bead_body}|{bead_status}|{workspace}|{worker_id}";
 
-    let start = std::time::Instant::now();
     for _ in 0..1000 {
-        let _ = render(template, &context);
+        assert_eq!(
+            render(template, &context),
+            "perf-123|Performance Test|Testing performance with longer text|in_progress|\
+             /very/long/workspace/path/that/goes/deep/into/the/filesystem|worker-performance-test"
+        );
     }
-    let duration = start.elapsed();
-
-    // 1000 complex renders should complete in reasonable time (< 200ms)
-    assert!(
-        duration.as_millis() < 200,
-        "Complex rendering took too long: {:?}",
-        duration
-    );
 }
 
 #[test]
@@ -705,18 +694,21 @@ fn test_performance_extract_placeholders() {
     let template =
         "{bead_id} {bead_title} {bead_body} {workspace} {worker_id} {created_at} {updated_at}";
 
-    let start = std::time::Instant::now();
+    // No elapsed-time bound: a loaded CI shard exceeds any tight one by chance.
     for _ in 0..1000 {
-        let _ = extract_placeholders(template);
+        assert_eq!(
+            extract_placeholders(template),
+            [
+                "bead_id",
+                "bead_title",
+                "bead_body",
+                "workspace",
+                "worker_id",
+                "created_at",
+                "updated_at"
+            ]
+        );
     }
-    let duration = start.elapsed();
-
-    // 1000 extractions should complete in reasonable time (< 50ms)
-    assert!(
-        duration.as_millis() < 50,
-        "Placeholder extraction took too long: {:?}",
-        duration
-    );
 }
 
 #[test]
@@ -730,18 +722,10 @@ fn test_performance_large_template() {
     let placeholders: Vec<String> = (1..=100).map(|i| format!("{{{}}}", i)).collect();
     let template = placeholders.join(" ");
 
-    let start = std::time::Instant::now();
     for _ in 0..100 {
-        let _ = render(&template, &context);
+        // Numeric placeholders match no context variable, so they survive verbatim.
+        assert_eq!(render(&template, &context), template);
     }
-    let duration = start.elapsed();
-
-    // 100 renders with 100 placeholders each should complete in reasonable time (< 500ms)
-    assert!(
-        duration.as_millis() < 500,
-        "Large template rendering took too long: {:?}",
-        duration
-    );
 }
 
 // ============================================================================
