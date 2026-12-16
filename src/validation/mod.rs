@@ -1661,30 +1661,17 @@ mod tests {
     /// A committed-state extraction must land under the dedicated sweep root
     /// (`<tmpdir>/needle-extractions/`) and be named after the bead, so the
     /// startup sweep can reap what a killed worker leaves behind. See
-    /// `scratch_sweep::sweep_temp_extractions` for the reaping side.
+    /// `scratch_sweep::sweep_temp_extractions` for the reaping side. The real
+    /// git fixture is `git_safety::test_support`, under that module's existing
+    /// process exception.
     #[tokio::test]
     async fn committed_state_extraction_lands_in_the_dedicated_root() {
-        let workspace = tempfile::tempdir().unwrap();
+        use crate::file_contention::git_safety::test_support;
+
+        let workspace = test_support::init_repo();
         std::fs::write(workspace.path().join("file.txt"), b"hello\n").unwrap();
-        let steps: &[&[&str]] = &[
-            &["init", "-b", "main"],
-            &["config", "user.email", "t@example.com"],
-            &["config", "user.name", "t"],
-            &["add", "."],
-            &["commit", "-m", "initial"],
-        ];
-        for args in steps {
-            let output = std::process::Command::new("git")
-                .args(*args)
-                .current_dir(workspace.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        test_support::git(workspace.path(), &["add", "--", "file.txt"]);
+        test_support::git(workspace.path(), &["commit", "-q", "-m", "add file"]);
 
         let subject = GateSubject::capture(workspace.path()).await.unwrap();
         let dir = extract_committed_state(workspace.path(), "needle-5ae8700b", &subject)
