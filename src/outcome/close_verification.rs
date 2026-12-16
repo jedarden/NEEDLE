@@ -210,7 +210,7 @@ impl CloseVerificationRuntime {
         // Only an extraction this runtime created itself is its own to clean
         // up; a test-seam directory belongs to whoever passed it in.
         if created_here {
-            let _ = tokio::fs::remove_dir_all(&extraction_dir).await;
+            crate::validation::remove_extraction_dir(&extraction_dir).await;
         }
         CloseEvidenceVerdict::Pass
     }
@@ -492,14 +492,7 @@ pub(crate) async fn collect_committed_rerun_commands(
             }
         }
     }
-    if let Err(error) = tokio::fs::remove_dir_all(&committed).await {
-        tracing::warn!(
-            bead_id = %bead.id,
-            path = %committed.display(),
-            error = %error,
-            "could not remove acceptance marker extraction"
-        );
-    }
+    crate::validation::remove_extraction_dir(&committed).await;
     Ok(commands)
 }
 

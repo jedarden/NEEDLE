@@ -2006,7 +2006,11 @@ fn run_worker(
         }
         crate::scratch_sweep::sweep_home_scratch(&config.worker.scratch_sweep, &workspace_roots)
     }) {
-        Ok(outcome) => record_scratch_sweep_outcome(&telemetry, &outcome),
+        Ok(outcome) => record_scratch_sweep_outcome(
+            &telemetry,
+            &outcome,
+            config.worker.scratch_sweep.ttl_hours,
+        ),
         Err(error) => {
             tracing::warn!(error = %error, "scratch startup sweep failed; worker startup will continue");
             let _ = telemetry.emit(
@@ -2240,11 +2244,26 @@ fn effective_boot_elapsed(
 fn record_scratch_sweep_outcome(
     telemetry: &Telemetry,
     outcome: &crate::scratch_sweep::SweepOutcome,
+    extraction_ttl_hours: u64,
 ) {
     use crate::scratch_sweep::SweepOutcome;
 
+    // Record where gate extractions live and how long the sweep may take to
+    // reap them, so the lifecycle shows why a given stale-threshold is safe.
+    let extraction_context = serde_json::json!({
+        "extraction_root": crate::scratch_sweep::extraction_root(),
+        "extraction_ttl_hours": extraction_ttl_hours,
+    });
+
     let (level, context) = match outcome {
-        SweepOutcome::Disabled => ("debug", serde_json::json!({ "status": "disabled" })),
+        SweepOutcome::Disabled => (
+            "debug",
+            serde_json::json!({
+                "status": "disabled",
+                "extraction_root": extraction_context["extraction_root"],
+                "extraction_ttl_hours": extraction_context["extraction_ttl_hours"],
+            }),
+        ),
         SweepOutcome::ScratchDirectoryMissing { path } => (
             "debug",
             serde_json::json!({
@@ -2270,6 +2289,8 @@ fn record_scratch_sweep_outcome(
                 "info",
                 serde_json::json!({
                     "status": "completed",
+                    "extraction_root": extraction_context["extraction_root"],
+                    "extraction_ttl_hours": extraction_context["extraction_ttl_hours"],
                     "entries_examined": report.entries_examined,
                     "stale_candidates": report.stale_candidates,
                     "removed_count": report.removed.len(),

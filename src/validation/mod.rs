@@ -723,6 +723,12 @@ impl CommandGate {
 /// This creates a clean copy of the captured commit in a temporary directory
 /// using `git archive`. This is used for running gates in isolation from
 /// uncommitted changes and from a concurrently moving workspace HEAD.
+///
+/// The extraction is created under [`crate::scratch_sweep::extraction_root`]
+/// (`<tmpdir>/needle-extractions/`), so a worker that dies mid-gate — the
+/// common case, not a handled failure — leaves its directory where the
+/// startup sweep can reap it after the TTL instead of stranding it at the
+/// temp directory's top level forever.
 pub(crate) async fn extract_committed_state(
     workspace: &Path,
     bead_id: &str,
@@ -735,9 +741,12 @@ pub(crate) async fn extract_committed_state(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    let root = crate::scratch_sweep::extraction_root();
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("failed to create extraction root {}", root.display()))?;
     let temp_dir = tempfile::Builder::new()
         .prefix(&format!("needle-clean-{safe_bead_id}-"))
-        .tempdir()
+        .tempdir_in(&root)
         .context("failed to create temporary directory for committed state extraction")?;
 
     let extract_dir = temp_dir.path();
@@ -762,20 +771,47 @@ pub(crate) async fn extract_committed_state(
     // Extract the captured revision, never the moving HEAD reference.
     crate::dispatch::extract_git_archive_revision(workspace, subject.revision(), extract_dir)?;
 
-    // Keep the temp directory alive by leaking it
-    // This is safe because the temporary directory will be cleaned up when the process exits
+    // Keep the temp directory alive past this call by leaking the guard:
+    // handled paths remove it through [`remove_extraction_dir`], a gate
+    // failure may preserve it for diagnosis, and anything else left behind
+    // (a killed worker above all) is reaped by the startup scratch sweep
+    // after the configured TTL. The operating system does not clean temp
+    // directories on process exit.
     let leaked_dir = PathBuf::from(extract_dir);
     std::mem::forget(temp_dir);
 
     Ok(leaked_dir)
 }
 
+/// Remove a gate extraction directory and, best-effort, its parent root once
+/// empty, so an idle host's temp directory carries no needle-owned entry at
+/// the top level. A concurrent extraction holding the root only makes the
+/// final `remove_dir` fail; that is ignored.
+pub(crate) async fn remove_extraction_dir(extraction_dir: &Path) {
+    if let Err(error) = tokio::fs::remove_dir_all(extraction_dir).await {
+        tracing::debug!(
+            path = %extraction_dir.display(),
+            error = %error,
+            "could not remove gate extraction directory"
+        );
+        return;
+    }
+    if let Some(parent) = extraction_dir.parent() {
+        if parent.file_name().and_then(|name| name.to_str())
+            == Some(crate::scratch_sweep::EXTRACTION_ROOT_DIR_NAME)
+        {
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
+}
+
 /// Extract a workspace's committed HEAD state into a temporary directory for
 /// consumers outside the gate registry (the close-evidence re-run).
 ///
 /// The directory is deliberately leaked exactly like the gate extractions it
-/// mirrors: the caller removes it when verification passed and leaves it in
-/// place for diagnosis when a command failed.
+/// mirrors: the caller removes it through [`remove_extraction_dir`] when
+/// verification passed and leaves it in place for diagnosis when a command
+/// failed — the startup sweep reaps anything still there after the TTL.
 pub(crate) async fn extract_head_for_verification(
     workspace: &Path,
     bead_id: &str,
@@ -826,7 +862,7 @@ impl Gate for CommandGate {
                             clean_dir = %dir.display(),
                             "removing clean extraction (all gates passed)"
                         );
-                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                        remove_extraction_dir(&dir).await;
                         // Return result and no directory (it was cleaned up)
                         (Some(result), None)
                     } else {
@@ -895,7 +931,7 @@ impl Gate for CommandGate {
                             clean_dir = %dir.display(),
                             "removing clean extraction (uncommitted dependency detected)"
                         );
-                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                        remove_extraction_dir(&dir).await;
                     }
 
                     return Ok(GateResult::Fail(format!(
@@ -1620,6 +1656,55 @@ mod tests {
         let gate =
             ValidationGate::from_commands(vec!["true".to_string()], workspace.clone()).unwrap();
         assert_eq!(gate.workspace(), &workspace);
+    }
+
+    /// A committed-state extraction must land under the dedicated sweep root
+    /// (`<tmpdir>/needle-extractions/`) and be named after the bead, so the
+    /// startup sweep can reap what a killed worker leaves behind. See
+    /// `scratch_sweep::sweep_temp_extractions` for the reaping side.
+    #[tokio::test]
+    async fn committed_state_extraction_lands_in_the_dedicated_root() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("file.txt"), b"hello\n").unwrap();
+        let steps: &[&[&str]] = &[
+            &["init", "-b", "main"],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "t"],
+            &["add", "."],
+            &["commit", "-m", "initial"],
+        ];
+        for args in steps {
+            let output = std::process::Command::new("git")
+                .args(*args)
+                .current_dir(workspace.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let subject = GateSubject::capture(workspace.path()).await.unwrap();
+        let dir = extract_committed_state(workspace.path(), "needle-5ae8700b", &subject)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dir.parent().and_then(|parent| parent.file_name()),
+            Some(std::ffi::OsStr::new(
+                crate::scratch_sweep::EXTRACTION_ROOT_DIR_NAME
+            ))
+        );
+        assert!(dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("needle-clean-needle-5ae8700b-")));
+        assert!(dir.join("file.txt").exists());
+
+        remove_extraction_dir(&dir).await;
+        assert!(!dir.exists());
     }
 
     // ── truncate_output tests ──

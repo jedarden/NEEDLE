@@ -86,6 +86,29 @@ fn is_workspace_disposable_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// Parent directory, under the system temp dir, that holds NEEDLE's own
+/// clean-gate extractions (`needle-clean-<bead-id>-XXXXXX`, created by
+/// `crate::validation::extract_committed_state`). Routing every extraction
+/// through one dedicated root is what makes the sweep below complete: the
+/// sweep never has to guess about stray names at the temp directory's top
+/// level beyond the legacy tier, and an idle host's temp directory carries no
+/// needle-owned entry at all once the sweep has emptied the root.
+pub const EXTRACTION_ROOT_DIR_NAME: &str = "needle-extractions";
+
+/// Name prefix of gate extractions created directly under the system temp dir
+/// by NEEDLE versions before [`EXTRACTION_ROOT_DIR_NAME`] existed. Those
+/// entries are needle-owned by construction (nothing else creates this shape)
+/// and accumulate forever without a dedicated parent root — 115 GB of them
+/// were observed on codinghome on 2026-12-15 — so they are swept where they
+/// lie rather than migrated.
+const LEGACY_EXTRACTION_PREFIX: &str = "needle-clean-";
+
+/// The directory, under the system temp dir, where clean-gate extractions are
+/// created. Honors `TMPDIR` through [`std::env::temp_dir`].
+pub(crate) fn extraction_root() -> PathBuf {
+    std::env::temp_dir().join(EXTRACTION_ROOT_DIR_NAME)
+}
+
 #[derive(Clone, Copy)]
 enum CandidateNamePolicy {
     FleetPrefixes,
@@ -142,7 +165,7 @@ pub fn sweep_home_scratch(
         &GitCheckoutAuditor,
         now,
     )?;
-    sweep_workspace_roots(
+    let workspace_outcome = sweep_workspace_roots(
         home_outcome,
         &home,
         workspace_roots,
@@ -150,7 +173,33 @@ pub fn sweep_home_scratch(
         &process_inspector,
         &GitWorkspaceAuditor,
         now,
-    )
+    )?;
+    match sweep_temp_extractions(
+        &std::env::temp_dir(),
+        config.ttl_hours,
+        &process_inspector,
+        now,
+    )? {
+        Some(report) => Ok(fold_completed(workspace_outcome, report)),
+        None => Ok(workspace_outcome),
+    }
+}
+
+/// Fold one more completed sweep report into a sweep outcome, so reclaims
+/// from a later pass are still visible when the earlier passes completed with
+/// nothing to do.
+fn fold_completed(outcome: SweepOutcome, report: SweepReport) -> SweepOutcome {
+    let mut base = match outcome {
+        SweepOutcome::Completed(existing) => Some(existing),
+        _ => None,
+    };
+    merge_sweep_report(&mut base, report);
+    match base {
+        Some(combined) => SweepOutcome::Completed(combined),
+        // merge_sweep_report always inserts the report; a defaulted outcome
+        // here is a truthful "nothing besides this pass" report.
+        None => SweepOutcome::Completed(SweepReport::default()),
+    }
 }
 
 /// Sweep an explicitly selected scratch directory with production safety
@@ -326,6 +375,310 @@ fn merge_sweep_report(base: &mut Option<SweepReport>, report: SweepReport) {
     base.skipped_safety += report.skipped_safety;
     base.bytes_reclaimed = base.bytes_reclaimed.saturating_add(report.bytes_reclaimed);
     base.removed.extend(report.removed);
+}
+
+/// Sweep stale NEEDLE gate extractions from the system temp directory.
+///
+/// NEEDLE's clean validation gates extract the captured commit into
+/// [`extraction_root()`] (`<tmpdir>/needle-extractions/`), named
+/// `needle-clean-<bead-id>-XXXXXX`. Handled gate paths remove their own
+/// extraction, but a worker that dies mid-gate (kill, crash, power loss)
+/// cannot, and a gate failure that preserves its extraction for diagnosis
+/// leaves it behind on purpose. This pass reaps both shapes once they age
+/// past the TTL:
+///
+/// - the dedicated parent root: every direct child is needle-managed, so any
+///   directory entry qualifies after the age, ownership, and process gates;
+/// - the legacy tier: `needle-clean-*` entries created directly under the
+///   temp directory by NEEDLE versions before the parent root existed.
+///
+/// The parent root itself is removed once this pass has emptied it, so an
+/// idle host's temp directory carries no needle-owned entry at the top level.
+///
+/// Gate parity with the workspace pass: directory (never a symlink), not
+/// itself a Git checkout, current-user ownership, TTL-aged, and a process
+/// gate read again immediately before deletion. There is deliberately no
+/// sweep lock: this pass runs only at worker startup, concurrent removal of
+/// the same candidate is benign (the loser's `remove_dir_all` fails with
+/// `NotFound` and is skipped quietly), and a lock file would itself be a
+/// needle-owned temp-directory entry that outlives the sweep.
+///
+/// Returns `Ok(None)` when the pass does not apply — the temp root is
+/// missing or is not a directory.
+fn sweep_temp_extractions(
+    temp_root: &Path,
+    ttl_hours: u64,
+    process_inspector: &dyn ProcessInspector,
+    now: SystemTime,
+) -> Result<Option<SweepReport>> {
+    if ttl_hours == 0 {
+        bail!("scratch sweep TTL must be at least one hour");
+    }
+    let metadata = match fs::symlink_metadata(temp_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", temp_root.display()))
+        }
+    };
+    if !metadata.file_type().is_dir() {
+        tracing::debug!(
+            temp_root = %temp_root.display(),
+            "temp extraction sweep skipped: root is not a directory"
+        );
+        return Ok(None);
+    }
+    let canonical_root = temp_root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", temp_root.display()))?;
+    let ttl_secs = ttl_hours
+        .checked_mul(60 * 60)
+        .context("scratch sweep TTL is too large")?;
+    let ttl = Duration::from_secs(ttl_secs);
+
+    let mut report = SweepReport::default();
+    sweep_extraction_entries(
+        &canonical_root,
+        ExtractionTier::Legacy,
+        ttl,
+        now,
+        process_inspector,
+        &mut report,
+    );
+
+    let extraction_dir = canonical_root.join(EXTRACTION_ROOT_DIR_NAME);
+    if extraction_dir.symlink_metadata().is_ok() {
+        sweep_extraction_entries(
+            &extraction_dir,
+            ExtractionTier::DedicatedRoot,
+            ttl,
+            now,
+            process_inspector,
+            &mut report,
+        );
+        // Only succeeds once every aged child is gone and no live extraction
+        // remains, which is exactly the idle-host end state.
+        if let Err(error) = fs::remove_dir(&extraction_dir) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::debug!(
+                    path = %extraction_dir.display(),
+                    error = %error,
+                    "extraction root kept (not empty or still in use)"
+                );
+            }
+        }
+    }
+
+    tracing::info!(
+        temp_root = %canonical_root.display(),
+        entries_examined = report.entries_examined,
+        stale_candidates = report.stale_candidates,
+        removed_count = report.removed.len(),
+        skipped_live = report.skipped_live,
+        skipped_safety = report.skipped_safety,
+        bytes_reclaimed = report.bytes_reclaimed,
+        "temp extraction sweep completed"
+    );
+
+    Ok(Some(report))
+}
+
+/// Which needle-owned location a candidate extraction was found in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtractionTier {
+    /// Directly under the system temp dir, `needle-clean-*` only.
+    Legacy,
+    /// Inside the dedicated [`EXTRACTION_ROOT_DIR_NAME`] parent, any name.
+    DedicatedRoot,
+}
+
+/// Qualify and remove stale extraction candidates from one needle-owned
+/// directory, folding counts into `report`.
+fn sweep_extraction_entries(
+    sweep_dir: &Path,
+    tier: ExtractionTier,
+    ttl: Duration,
+    now: SystemTime,
+    process_inspector: &dyn ProcessInspector,
+    report: &mut SweepReport,
+) {
+    let entries = match fs::read_dir(sweep_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                sweep_dir = %sweep_dir.display(),
+                error = %error,
+                "temp extraction sweep could not read sweep directory"
+            );
+            report.skipped_safety += 1;
+            return;
+        }
+    };
+
+    for entry_result in entries {
+        report.entries_examined += 1;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(error = %error, "temp extraction sweep could not inspect directory entry");
+                continue;
+            }
+        };
+
+        let Some(candidate) =
+            qualify_extraction_candidate(sweep_dir, &entry, tier, ttl, now, report)
+        else {
+            continue;
+        };
+        report.stale_candidates += 1;
+
+        if !process_gate_allows(&candidate, process_inspector, report, "initial") {
+            continue;
+        }
+
+        let bytes = match allocated_size(&candidate) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %candidate.display(),
+                    error = %error,
+                    "preserving stale gate extraction because its size could not be read"
+                );
+                continue;
+            }
+        };
+
+        // Recheck immediately before deletion; busy and indeterminate both
+        // preserve the candidate.
+        if !process_gate_allows(&candidate, process_inspector, report, "final") {
+            continue;
+        }
+
+        match fs::remove_dir_all(&candidate) {
+            Ok(()) => {
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
+                report.removed.push(RemovedCheckout {
+                    path: candidate.clone(),
+                    bytes_reclaimed: bytes,
+                });
+                tracing::info!(
+                    path = %candidate.display(),
+                    bytes_reclaimed = bytes,
+                    "removed stale NEEDLE gate extraction"
+                );
+            }
+            // A concurrent sweep removed it first; nothing to preserve.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %candidate.display(),
+                    error = %error,
+                    "failed to remove stale NEEDLE gate extraction"
+                );
+            }
+        }
+    }
+}
+
+/// Qualification gates for one extraction candidate. Returns `None` for
+/// entries that do not qualify (not a match, still fresh, or unsafe to
+/// remove), counting safety skips where the reason is a preserved hazard.
+fn qualify_extraction_candidate(
+    sweep_dir: &Path,
+    entry: &fs::DirEntry,
+    tier: ExtractionTier,
+    ttl: Duration,
+    now: SystemTime,
+    report: &mut SweepReport,
+) -> Option<PathBuf> {
+    let name = entry.file_name();
+    let name = name.to_str()?;
+    if tier == ExtractionTier::Legacy && !name.starts_with(LEGACY_EXTRACTION_PREFIX) {
+        return None;
+    }
+
+    let metadata = match fs::symlink_metadata(entry.path()) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %entry.path().display(),
+                error = %error,
+                "could not inspect gate extraction candidate"
+            );
+            return None;
+        }
+    };
+    // A symlink never qualifies: deletion through it could escape the sweep
+    // directory, and a file entry is not an extraction.
+    if !metadata.file_type().is_dir() {
+        return None;
+    }
+    if !owned_by_current_user(&metadata) {
+        report.skipped_safety += 1;
+        tracing::warn!(
+            path = %entry.path().display(),
+            "preserving gate extraction candidate owned by another user"
+        );
+        return None;
+    }
+    // An extraction is an archive extract: a directory carrying its own
+    // `.git` entry is a real checkout whose unpushed state nothing here can
+    // vouch for, whatever its name.
+    if entry.path().join(".git").symlink_metadata().is_ok() {
+        report.skipped_safety += 1;
+        tracing::warn!(
+            path = %entry.path().display(),
+            "preserving gate extraction candidate that is itself a Git checkout"
+        );
+        return None;
+    }
+
+    let modified = match metadata.modified() {
+        Ok(modified) => modified,
+        Err(error) => {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %entry.path().display(),
+                error = %error,
+                "could not read gate extraction candidate age"
+            );
+            return None;
+        }
+    };
+    let Ok(age) = now.duration_since(modified) else {
+        return None;
+    };
+    if age < ttl {
+        return None;
+    }
+
+    let canonical_candidate = match entry.path().canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %entry.path().display(),
+                error = %error,
+                "could not resolve gate extraction candidate"
+            );
+            return None;
+        }
+    };
+    if canonical_candidate.parent() != Some(sweep_dir) {
+        report.skipped_safety += 1;
+        tracing::warn!(
+            path = %canonical_candidate.display(),
+            sweep_dir = %sweep_dir.display(),
+            "preserving gate extraction candidate that is not a direct child of the sweep directory"
+        );
+        return None;
+    }
+
+    Some(canonical_candidate)
 }
 
 /// Sweep disposable verify extracts from the top level of one workspace.
@@ -1333,6 +1686,164 @@ mod tests {
             SweepOutcome::Completed(report) => report,
             other => panic!("expected completed sweep, got {other:?}"),
         }
+    }
+
+    /// One clean-gate extraction shape: a plain directory with payload and no
+    /// `.git` of its own (an archive extract, not a checkout). Distinct from
+    /// `make_extract` above because these tests assert reclaimed bytes.
+    fn make_gate_extract(root: &Path, name: &str) -> PathBuf {
+        let extract = root.join(name);
+        fs::create_dir_all(extract.join("src")).unwrap();
+        fs::write(extract.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        fs::create_dir_all(extract.join("target/debug")).unwrap();
+        fs::write(extract.join("target/debug/artifact"), vec![b'x'; 8192]).unwrap();
+        extract
+    }
+
+    fn temp_sweep(
+        temp_root: &Path,
+        ttl_hours: u64,
+        inspector: &dyn ProcessInspector,
+        now: SystemTime,
+    ) -> Option<SweepReport> {
+        sweep_temp_extractions(temp_root, ttl_hours, inspector, now).unwrap()
+    }
+
+    #[test]
+    fn temp_extraction_sweep_reaps_legacy_and_dedicated_root_entries() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+        let extraction_root = root.join(EXTRACTION_ROOT_DIR_NAME);
+
+        let stale_legacy = make_gate_extract(root, "needle-clean-needle-abc-Ab12Cd");
+        make_old(&stale_legacy, now);
+        let stale_dedicated = make_gate_extract(&extraction_root, "needle-clean-needle-def-Ef34Gh");
+        make_old(&stale_dedicated, now);
+        // The bead's evidence shape: gate-reattempt probe dirs are legacy
+        // entries too.
+        let stale_probe = make_gate_extract(root, "needle-clean-gate-reattempt-probe-Xy56Zw");
+        make_old(&stale_probe, now);
+
+        let fresh_legacy = make_gate_extract(root, "needle-clean-needle-young-Yo78Ab");
+        let foreign_old = make_gate_extract(root, "tmp.not-ours");
+        make_old(&foreign_old, now);
+        fs::write(root.join("needle-clean-needle-a-file"), b"not a dir").unwrap();
+
+        let report = temp_sweep(root, 48, &ClearProcesses, now).expect("sweep applies");
+
+        assert!(!stale_legacy.exists());
+        assert!(!stale_dedicated.exists());
+        assert!(!stale_probe.exists());
+        assert!(
+            !extraction_root.exists(),
+            "emptied extraction root is removed"
+        );
+        assert!(fresh_legacy.exists());
+        assert!(foreign_old.exists());
+        assert!(root.join("needle-clean-needle-a-file").exists());
+
+        assert_eq!(report.stale_candidates, 3);
+        assert_eq!(report.removed.len(), 3);
+        assert_eq!(report.skipped_live, 0);
+        assert_eq!(report.skipped_safety, 0);
+        assert!(report.bytes_reclaimed >= 8192 * 3);
+    }
+
+    #[test]
+    fn temp_extraction_sweep_keeps_root_while_a_fresh_child_remains() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+        let extraction_root = root.join(EXTRACTION_ROOT_DIR_NAME);
+
+        let fresh = make_gate_extract(&extraction_root, "needle-clean-needle-live-Ab11Cd");
+        let report = temp_sweep(root, 48, &ClearProcesses, now).expect("sweep applies");
+
+        assert!(fresh.exists());
+        assert!(extraction_root.exists());
+        assert_eq!(report.removed.len(), 0);
+    }
+
+    #[test]
+    fn temp_extraction_sweep_preserves_candidates_used_by_live_process() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+
+        let stale_legacy = make_gate_extract(root, "needle-clean-needle-abc-Ab12Cd");
+        make_old(&stale_legacy, now);
+        let stale_dedicated = make_gate_extract(
+            &root.join(EXTRACTION_ROOT_DIR_NAME),
+            "needle-clean-needle-def-Ef34Gh",
+        );
+        make_old(&stale_dedicated, now);
+
+        let report = temp_sweep(root, 48, &BusyProcesses, now).expect("sweep applies");
+
+        assert!(stale_legacy.exists());
+        assert!(stale_dedicated.exists());
+        assert_eq!(report.stale_candidates, 2);
+        assert_eq!(report.skipped_live, 2);
+        assert!(report.removed.is_empty());
+    }
+
+    #[test]
+    fn temp_extraction_sweep_preserves_candidates_when_inspection_is_indeterminate() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+
+        let stale = make_gate_extract(root, "needle-clean-needle-abc-Ab12Cd");
+        make_old(&stale, now);
+
+        let report = temp_sweep(root, 48, &IndeterminateProcesses, now).expect("sweep applies");
+
+        assert!(stale.exists());
+        assert_eq!(report.stale_candidates, 1);
+        assert_eq!(report.skipped_safety, 1);
+        assert!(report.removed.is_empty());
+    }
+
+    #[test]
+    fn temp_extraction_sweep_preserves_git_checkout_shaped_candidate() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+
+        let checkout = make_clone_marker(root, "needle-clean-needle-real-checkout-Ab12Cd");
+        make_old(&checkout, now);
+
+        let report = temp_sweep(root, 48, &ClearProcesses, now).expect("sweep applies");
+
+        assert!(checkout.exists());
+        assert_eq!(report.stale_candidates, 0);
+        assert_eq!(report.skipped_safety, 1);
+    }
+
+    #[test]
+    fn temp_extraction_sweep_skips_missing_temp_root() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("no-such-temp-dir");
+        let now = SystemTime::now();
+
+        assert!(temp_sweep(&missing, 48, &ClearProcesses, now).is_none());
+    }
+
+    #[test]
+    fn temp_extraction_sweep_requires_positive_ttl() {
+        let temp = TempDir::new().unwrap();
+        let now = SystemTime::now();
+
+        assert!(sweep_temp_extractions(temp.path(), 0, &ClearProcesses, now).is_err());
+    }
+
+    #[test]
+    fn extraction_root_sits_under_the_system_temp_dir() {
+        assert_eq!(
+            extraction_root(),
+            std::env::temp_dir().join(EXTRACTION_ROOT_DIR_NAME)
+        );
     }
 
     #[test]

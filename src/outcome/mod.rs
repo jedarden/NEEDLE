@@ -1748,14 +1748,7 @@ impl OutcomeHandler {
         let result = self
             .run_verification_gates_from_committed_tree(bead, &selection_dir)
             .await;
-        if let Err(error) = tokio::fs::remove_dir_all(&selection_dir).await {
-            tracing::warn!(
-                bead_id = %bead.id,
-                path = %selection_dir.display(),
-                error = %error,
-                "could not remove committed gate-selection extraction"
-            );
-        }
+        crate::validation::remove_extraction_dir(&selection_dir).await;
         if let Err(error) = subject.verify_current(&bead.workspace).await {
             return Ok(committed_gate_selection_error(
                 "git rev-parse HEAD",

@@ -106,10 +106,20 @@ The `run_in: workspace` mode preserves this capability while making clean execut
 ### Extraction Process
 
 ```bash
-git archive HEAD | tar -x -C /tmp/needle-clean-<bead-id>
+git archive HEAD | tar -x -C /tmp/needle-extractions/needle-clean-<bead-id>-XXXXXX
 ```
 
-The extraction directory is named with the bead ID for easy identification during failure diagnosis.
+The extraction directory is named with the bead ID for easy identification during failure
+diagnosis, and every extraction is created under the dedicated
+`needle-extractions/` parent root so one supervisor sweep can reap the ones no one
+removed: a worker killed mid-gate cannot clean up after itself, and a failed gate
+keeps its extraction for diagnosis by contract. Handled paths remove their own
+extraction (and the parent root once empty); the startup scratch sweep
+(`scratch_sweep::sweep_temp_extractions`, `worker.scratch_sweep.ttl_hours`, default
+48h) reaps stale entries in the root and the pre-root legacy `needle-clean-*`
+directories directly under the temp dir. The recorded sweep telemetry carries
+`extraction_root` and `extraction_ttl_hours` so the threshold is auditable from
+the worker lifecycle.
 
 ### Gate Execution
 
