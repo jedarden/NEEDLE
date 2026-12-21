@@ -5184,7 +5184,19 @@ mod tests {
 
         // (name, heartbeat fixture, claim stale by TTL, snapshot claim epoch,
         //  release expected, evidence on the unknown verdict when kept)
-        let cases: [(&str, HeartbeatFixture, bool, Option<u64>, bool, &str); 5] = [
+        /// One evidence-shape case: (name, heartbeat fixture, claim stale by
+        /// TTL, snapshot claim epoch, release expected, evidence on the
+        /// unknown verdict when kept).
+        type LegacyClaimCase = (
+            &'static str,
+            HeartbeatFixture,
+            bool,
+            Option<u64>,
+            bool,
+            &'static str,
+        );
+
+        let cases: [LegacyClaimCase; 5] = [
             // (a) Legacy-unfenced claim, TTL expired, only a stale silent
             // heartbeat: reaped through revision-fenced recovery.
             (
