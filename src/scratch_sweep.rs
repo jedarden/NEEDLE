@@ -16,7 +16,19 @@
 //! allow-list, age past the TTL, current-user ownership, a clear process gate
 //! re-read immediately before deletion, and no paths tracked by the
 //! workspace's index. The same name shapes are recorded in the workspace's
-//! `.git/info/exclude` so fresh extracts stay out of Git scans.
+//! `.git/info/exclude` so fresh extracts stay out of Git scans. An
+//! allow-listed top-level candidate that *is* an independent clone (a real
+//! `.git/` directory) is no longer skipped outright: it must additionally
+//! pass the same clone audit as the scratch sweeps before it may be removed.
+//!
+//! Two secondary locations that the passes above cannot reach get their own
+//! direct-children scan for the verify-extract name shapes: `~/.needle/tmp/`
+//! (one level below the NEEDLE-home root) and a workspace's `.git/` directory
+//! (where workers have improvised extracts, and where nothing Git maintains
+//! matches those shapes). Both apply the same gates — directory, ownership,
+//! TTL, process gate read twice, clone audit for real checkouts — with the
+//! clone audit standing in for the workspace-index audit that a
+//! `.needle/tmp` entry has no workspace to receive.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -84,6 +96,23 @@ fn is_workspace_disposable_name(name: &str) -> bool {
     WORKSPACE_DISPOSABLE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether a directory name in a needle-owned secondary location
+/// (`~/.needle/tmp/` or a workspace's `.git/`) is a disposable verify
+/// extract. Workers improvising verification extracts have left
+/// `needle-<bead>-verify`, `jedarden-<bead>-verify.<rand>`,
+/// `verify-<repo>-<rand>`, and `.verify-<repo>-<rand>` shapes in both
+/// (observed on codinghome 2026-12-13..21). Deliberately narrow: no name Git
+/// maintains inside `.git/` and no runtime artifact in `.needle/tmp/` starts
+/// with `verify-`/`.verify-`, ends with `-verify`, or embeds `-verify.`, and
+/// a match still has to pass the directory, ownership, TTL, shape, and
+/// process gates before anything is removed.
+fn is_secondary_verify_extract_name(name: &str) -> bool {
+    name.starts_with("verify-")
+        || name.starts_with(".verify-")
+        || name.ends_with("-verify")
+        || name.contains("-verify.")
 }
 
 /// Parent directory, under the system temp dir, that holds NEEDLE's own
@@ -171,7 +200,10 @@ pub fn sweep_home_scratch(
         workspace_roots,
         config.ttl_hours,
         &process_inspector,
-        &GitWorkspaceAuditor,
+        WorkspaceSweepAuditors {
+            tracked: &GitWorkspaceAuditor,
+            checkout: &GitCheckoutAuditor,
+        },
         now,
     )?;
     match sweep_temp_extractions(
@@ -286,6 +318,57 @@ fn sweep_home_roots(
         }
     }
 
+    // Verify extracts also collect one level below the NEEDLE-home root, in
+    // `.needle/tmp/`, where neither root sweep looks. The pass shares the
+    // `.needle` sweep lock: a concurrent boot's root sweep already holds it,
+    // and skipping the tmp scan until the next boot is cheaper than racing a
+    // second scanner over the same territory.
+    let needle_tmp = home.join(".needle").join("tmp");
+    if needle_tmp.symlink_metadata().is_ok() {
+        let lock_path = home.join(".needle").join(SWEEP_LOCK_FILE);
+        let tmp_lock = match acquire_lock_file(&lock_path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => None,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                None
+            }
+        };
+        if let Some(_tmp_lock) = tmp_lock {
+            match needle_tmp.canonicalize() {
+                Ok(canonical_tmp) => {
+                    let ttl_secs = ttl_hours
+                        .checked_mul(60 * 60)
+                        .context("scratch sweep TTL is too large")?;
+                    sweep_secondary_verify_extracts(
+                        &canonical_tmp,
+                        Duration::from_secs(ttl_secs),
+                        now,
+                        process_inspector,
+                        checkout_auditor,
+                        &mut combined,
+                    );
+                    completed_roots += 1;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(
+                            anyhow::Error::new(error)
+                                .context(format!("failed to resolve {}", needle_tmp.display())),
+                        );
+                    }
+                }
+            }
+        } else if first_error.is_none() {
+            tracing::info!(
+                path = %needle_tmp.display(),
+                "needle tmp verify-extract sweep is already covered by a running sweep"
+            );
+        }
+    }
+
     if let Some(error) = first_error {
         return Err(error);
     }
@@ -302,6 +385,14 @@ fn sweep_home_roots(
     unreachable!("the home sweep always visits at least one root")
 }
 
+/// The two audits one workspace sweep needs: whether the workspace's index
+/// tracks anything under a candidate, and whether an independent clone is
+/// safe to remove.
+struct WorkspaceSweepAuditors<'a> {
+    tracked: &'a dyn WorkspaceTrackedAuditor,
+    checkout: &'a dyn CheckoutAuditor,
+}
+
 /// Fold workspace-root sweeps into the outcome of the home-roots sweep.
 ///
 /// Roots that already are one of the home sweep's own roots keep that sweep's
@@ -313,7 +404,7 @@ fn sweep_workspace_roots(
     workspace_roots: &[PathBuf],
     ttl_hours: u64,
     process_inspector: &dyn ProcessInspector,
-    tracked_auditor: &dyn WorkspaceTrackedAuditor,
+    auditors: WorkspaceSweepAuditors<'_>,
     now: SystemTime,
 ) -> Result<SweepOutcome> {
     let reserved = [home.join("scratch"), home.join(".needle")];
@@ -347,8 +438,7 @@ fn sweep_workspace_roots(
 
     let mut first_error = None;
     for root in &roots {
-        match sweep_workspace_disposables(root, ttl_hours, process_inspector, tracked_auditor, now)
-        {
+        match sweep_workspace_disposables(root, ttl_hours, process_inspector, &auditors, now) {
             Ok(Some(report)) => merge_sweep_report(&mut combined, report),
             Ok(None) => {}
             Err(error) => {
@@ -691,7 +781,7 @@ fn sweep_workspace_disposables(
     workspace_root: &Path,
     ttl_hours: u64,
     process_inspector: &dyn ProcessInspector,
-    tracked_auditor: &dyn WorkspaceTrackedAuditor,
+    auditors: &WorkspaceSweepAuditors<'_>,
     now: SystemTime,
 ) -> Result<Option<SweepReport>> {
     if ttl_hours == 0 {
@@ -737,7 +827,7 @@ fn sweep_workspace_disposables(
     // Fresh matching directories stay out of Git scans even before they age
     // past the TTL. Failure here is non-fatal: every removal keeps its own
     // tracked-path gate, and housekeeping must not fail worker startup.
-    if let Err(error) = tracked_auditor.ensure_exclude_patterns(&canonical_root) {
+    if let Err(error) = auditors.tracked.ensure_exclude_patterns(&canonical_root) {
         tracing::warn!(
             workspace = %canonical_root.display(),
             error = %error,
@@ -764,7 +854,7 @@ fn sweep_workspace_disposables(
             }
         };
 
-        let Some(candidate) =
+        let Some((candidate, is_clone)) =
             qualify_workspace_candidate(&canonical_root, &entry, ttl, now, &mut report)
         else {
             continue;
@@ -775,7 +865,30 @@ fn sweep_workspace_disposables(
             continue;
         }
 
-        match tracked_auditor.has_tracked_paths(&canonical_root, &candidate) {
+        // A candidate carrying its own real `.git/` directory is an
+        // independent clone: the workspace's index cannot vouch for its
+        // unpushed state, so the same audit the scratch sweeps apply — origin,
+        // no stashes, no commits absent from remote refs — must pass before
+        // it may be removed.
+        if is_clone {
+            match auditors.checkout.audit(&candidate) {
+                CheckoutAudit::Safe => {}
+                CheckoutAudit::Preserve(reason) => {
+                    report.skipped_safety += 1;
+                    tracing::warn!(
+                        path = %candidate.display(),
+                        reason = %reason,
+                        "preserving stale workspace clone because its Git audit was not safe"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        match auditors
+            .tracked
+            .has_tracked_paths(&canonical_root, &candidate)
+        {
             Ok(false) => {}
             Ok(true) => {
                 report.skipped_safety += 1;
@@ -858,6 +971,21 @@ fn sweep_workspace_disposables(
         }
     }
 
+    // Verify extracts have also been improvised inside the workspace's own
+    // `.git/` directory, where neither this top-level pass nor any other
+    // sweep reaches (observed: `.git/verify-<bead>-<rand>`, 6.2 GB, 2026-12).
+    // Nothing Git maintains inside `.git/` matches the verify-extract name
+    // shapes, so a direct-children scan there is safe, and the workspace
+    // sweep lock acquired above already serializes it.
+    sweep_secondary_verify_extracts(
+        &canonical_root.join(".git"),
+        ttl,
+        now,
+        process_inspector,
+        auditors.checkout,
+        &mut report,
+    );
+
     tracing::info!(
         workspace = %canonical_root.display(),
         entries_examined = report.entries_examined,
@@ -872,13 +1000,17 @@ fn sweep_workspace_disposables(
     Ok(Some(report))
 }
 
+/// Qualify one workspace-top-level disposable-extract candidate. Returns the
+/// canonical candidate path plus whether the candidate is itself an
+/// independent clone (a real `.git/` directory with a config), which callers
+/// must additionally audit before removal.
 fn qualify_workspace_candidate(
     canonical_root: &Path,
     entry: &fs::DirEntry,
     ttl: Duration,
     now: SystemTime,
     report: &mut SweepReport,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, bool)> {
     let name = entry.file_name();
     let name = name.to_str()?;
     if !is_workspace_disposable_name(name) {
@@ -911,17 +1043,34 @@ fn qualify_workspace_candidate(
         return None;
     }
 
-    // Only the archive-extract shape qualifies: a directory carrying its own
-    // `.git` entry is a real checkout or worktree whose unpushed state the
-    // workspace's index cannot vouch for.
-    if entry.path().join(".git").symlink_metadata().is_ok() {
-        report.skipped_safety += 1;
-        tracing::warn!(
-            path = %entry.path().display(),
-            "preserving workspace extract candidate that is itself a Git checkout"
-        );
-        return None;
-    }
+    // Shape gate. A real `.git/` directory makes the candidate an independent
+    // clone: it still qualifies, but only a passing clone audit may remove it
+    // (the workspace's index cannot vouch for its unpushed state). A `.git`
+    // *file* is a worktree whose checkout belongs to another repository's
+    // branch — that tree is preserved outright, whatever its name.
+    let git_metadata = fs::symlink_metadata(entry.path().join(".git"));
+    let is_clone = match git_metadata {
+        Err(_) => false,
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            if !entry.path().join(".git/config").is_file() {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    "preserving workspace extract candidate with an unrecognizable .git directory"
+                );
+                return None;
+            }
+            true
+        }
+        Ok(_) => {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %entry.path().display(),
+                "preserving workspace extract candidate that is itself a Git worktree"
+            );
+            return None;
+        }
+    };
 
     let modified = match metadata.modified() {
         Ok(modified) => modified,
@@ -964,7 +1113,240 @@ fn qualify_workspace_candidate(
         return None;
     }
 
-    Some(canonical_candidate)
+    Some((canonical_candidate, is_clone))
+}
+
+/// Sweep one needle-owned directory of verify-extract candidates by
+/// direct-children scan: `~/.needle/tmp/` and a workspace's `.git/` directory.
+///
+/// The same gates as the archive-extract passes apply — verify-extract name
+/// shape, directory (never a symlink), current-user ownership, TTL age,
+/// canonical direct child, and a process gate read again immediately before
+/// deletion — with the clone audit standing in for the workspace-index audit
+/// that entries here have no workspace index to receive. A candidate carrying
+/// a real `.git/` directory is audited like any independent clone; one
+/// carrying a `.git` file (a worktree) is preserved outright.
+fn sweep_secondary_verify_extracts(
+    sweep_dir: &Path,
+    ttl: Duration,
+    now: SystemTime,
+    process_inspector: &dyn ProcessInspector,
+    checkout_auditor: &dyn CheckoutAuditor,
+    report: &mut SweepReport,
+) {
+    let entries = match fs::read_dir(sweep_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                sweep_dir = %sweep_dir.display(),
+                error = %error,
+                "secondary verify-extract sweep could not read sweep directory"
+            );
+            report.skipped_safety += 1;
+            return;
+        }
+    };
+
+    for entry_result in entries {
+        report.entries_examined += 1;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    error = %error,
+                    "secondary verify-extract sweep could not inspect directory entry"
+                );
+                continue;
+            }
+        };
+
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_secondary_verify_extract_name(name) {
+            continue;
+        }
+
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    error = %error,
+                    "could not inspect secondary verify-extract candidate"
+                );
+                continue;
+            }
+        };
+        // A symlink never qualifies: deletion through it could escape the
+        // sweep directory.
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        if !owned_by_current_user(&metadata) {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %entry.path().display(),
+                "preserving secondary verify-extract candidate owned by another user"
+            );
+            continue;
+        }
+
+        // Shape gate, identical to the workspace-top-level one: a real
+        // `.git/` directory is an independent clone and must pass the clone
+        // audit; a `.git` file is a worktree and is preserved outright.
+        let mut is_clone = false;
+        match fs::symlink_metadata(entry.path().join(".git")) {
+            Err(_) => {}
+            Ok(git_metadata) if git_metadata.file_type().is_dir() => {
+                if !entry.path().join(".git/config").is_file() {
+                    report.skipped_safety += 1;
+                    tracing::warn!(
+                        path = %entry.path().display(),
+                        "preserving secondary verify-extract candidate with an unrecognizable .git directory"
+                    );
+                    continue;
+                }
+                is_clone = true;
+            }
+            Ok(_) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    "preserving secondary verify-extract candidate that is itself a Git worktree"
+                );
+                continue;
+            }
+        }
+
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    error = %error,
+                    "could not read secondary verify-extract candidate age"
+                );
+                continue;
+            }
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < ttl {
+            continue;
+        }
+
+        let canonical_candidate = match entry.path().canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    error = %error,
+                    "could not resolve secondary verify-extract candidate"
+                );
+                continue;
+            }
+        };
+        if canonical_candidate.parent() != Some(sweep_dir) {
+            report.skipped_safety += 1;
+            tracing::warn!(
+                path = %canonical_candidate.display(),
+                sweep_dir = %sweep_dir.display(),
+                "preserving secondary verify-extract candidate that is not a direct child of the sweep directory"
+            );
+            continue;
+        }
+
+        report.stale_candidates += 1;
+
+        if !process_gate_allows(&canonical_candidate, process_inspector, report, "initial") {
+            continue;
+        }
+
+        if is_clone {
+            match checkout_auditor.audit(&canonical_candidate) {
+                CheckoutAudit::Safe => {}
+                CheckoutAudit::Preserve(reason) => {
+                    report.skipped_safety += 1;
+                    tracing::warn!(
+                        path = %canonical_candidate.display(),
+                        reason = %reason,
+                        "preserving stale secondary verify clone because its Git audit was not safe"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        let bytes = match allocated_size(&canonical_candidate) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %canonical_candidate.display(),
+                    error = %error,
+                    "preserving stale secondary verify extract because its size could not be read"
+                );
+                continue;
+            }
+        };
+
+        // Recheck immediately before deletion; busy and indeterminate both
+        // preserve the candidate.
+        match process_inspector.inspect(&canonical_candidate) {
+            ProcessUse::Clear => {}
+            ProcessUse::Busy { pid, reason } => {
+                report.skipped_live += 1;
+                tracing::info!(
+                    path = %canonical_candidate.display(),
+                    pid,
+                    reason = %reason,
+                    "preserving stale secondary verify extract used by a live process"
+                );
+                continue;
+            }
+            ProcessUse::Indeterminate(reason) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %canonical_candidate.display(),
+                    reason = %reason,
+                    "preserving stale secondary verify extract because process inspection was inconclusive"
+                );
+                continue;
+            }
+        }
+
+        match fs::remove_dir_all(&canonical_candidate) {
+            Ok(()) => {
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
+                report.removed.push(RemovedCheckout {
+                    path: canonical_candidate.clone(),
+                    bytes_reclaimed: bytes,
+                });
+                tracing::info!(
+                    path = %canonical_candidate.display(),
+                    bytes_reclaimed = bytes,
+                    "removed stale secondary verify extract"
+                );
+            }
+            // A concurrent sweep removed it first; nothing to preserve.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                report.skipped_safety += 1;
+                tracing::warn!(
+                    path = %canonical_candidate.display(),
+                    error = %error,
+                    "failed to remove stale secondary verify extract"
+                );
+            }
+        }
+    }
 }
 
 /// Workspace-side audits for the disposable-extract sweep: whether Git tracks
@@ -1640,6 +2022,14 @@ mod tests {
         }
     }
 
+    struct PreservingCheckout;
+
+    impl CheckoutAuditor for PreservingCheckout {
+        fn audit(&self, _candidate: &Path) -> CheckoutAudit {
+            CheckoutAudit::Preserve("checkout has unpushed commits".to_string())
+        }
+    }
+
     struct IndeterminateProcesses;
 
     impl ProcessInspector for IndeterminateProcesses {
@@ -2195,7 +2585,27 @@ mod tests {
         auditor: &dyn WorkspaceTrackedAuditor,
         now: SystemTime,
     ) -> SweepReport {
-        match sweep_workspace_disposables(workspace, ttl_hours, inspector, auditor, now) {
+        sweep_workspace_with_auditor(workspace, ttl_hours, inspector, auditor, &SafeCheckout, now)
+    }
+
+    fn sweep_workspace_with_auditor(
+        workspace: &Path,
+        ttl_hours: u64,
+        inspector: &dyn ProcessInspector,
+        auditor: &dyn WorkspaceTrackedAuditor,
+        checkout_auditor: &dyn CheckoutAuditor,
+        now: SystemTime,
+    ) -> SweepReport {
+        match sweep_workspace_disposables(
+            workspace,
+            ttl_hours,
+            inspector,
+            &WorkspaceSweepAuditors {
+                tracked: auditor,
+                checkout: checkout_auditor,
+            },
+            now,
+        ) {
             Ok(Some(report)) => report,
             Ok(None) => panic!("workspace sweep did not apply for {}", workspace.display()),
             Err(error) => panic!("workspace sweep failed: {error}"),
@@ -2370,12 +2780,20 @@ mod tests {
         let checkout = make_clone_marker(&workspace, ".verify-real-clone.abc123");
         make_old(&checkout, now);
 
-        let report = sweep_workspace(&workspace, 48, &ClearProcesses, &UntrackedWorkspaces, now);
+        // The default test auditor preserves, standing in for a clone whose
+        // audit found unpushed state: it counts as a stale candidate but the
+        // clone audit keeps it.
+        let report = sweep_workspace_with_auditor(
+            &workspace,
+            48,
+            &ClearProcesses,
+            &UntrackedWorkspaces,
+            &PreservingCheckout,
+            now,
+        );
 
         assert!(checkout.exists());
-        // The checkout shape is rejected during qualification, so it never
-        // counts as a stale candidate — only as a safety preserve.
-        assert_eq!(report.stale_candidates, 0);
+        assert_eq!(report.stale_candidates, 1);
         assert_eq!(report.skipped_safety, 1);
         assert!(report.removed.is_empty());
     }
@@ -2392,13 +2810,207 @@ mod tests {
             temp.path(),
             48,
             &ClearProcesses,
-            &UntrackedWorkspaces,
+            &WorkspaceSweepAuditors {
+                tracked: &UntrackedWorkspaces,
+                checkout: &SafeCheckout,
+            },
             now,
         )
         .unwrap();
 
         assert!(outcome.is_none());
         assert!(stale.exists());
+    }
+
+    #[test]
+    fn secondary_verify_extract_name_matching_is_narrow() {
+        for name in [
+            "verify-needle-ebe67029-O9XZEZ",
+            ".verify-needle-ebe67029-XxDrWg",
+            "needle-1155e547-verify",
+            "jedarden-051b1a7a-attempt20-verify",
+            "jedarden-ece3fdfa-verify.RWtdnQ",
+            "jedarden-deploy-gate-verify.RWtdnQ",
+            // A matching *name* on a file entry: the directory gate is what
+            // keeps files safe, not the name predicate.
+            "bead-8d7688a5-verify.log",
+        ] {
+            assert!(
+                is_secondary_verify_extract_name(name),
+                "expected {name} to match"
+            );
+        }
+
+        for name in [
+            "objects",
+            "refs",
+            "hooks",
+            "info",
+            "logs",
+            "state",
+            "snapshots",
+            "config",
+            "verify",
+            "verifyx-abc",
+            "distestsuite",
+            "index",
+        ] {
+            assert!(
+                !is_secondary_verify_extract_name(name),
+                "expected {name} NOT to match"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_pass_removes_stale_allowlisted_clone_after_safe_audit() {
+        let temp = TempDir::new().unwrap();
+        let workspace = make_workspace_marker(temp.path());
+        let now = SystemTime::now();
+
+        // The leak shape from disk-90ad845d: a full clone parked at the
+        // workspace top level under an extract-style name.
+        let clone = make_clone_marker(&workspace, ".verify-needle-ebe67029-XxDrWg");
+        make_old(&clone, now);
+
+        let report = sweep_workspace_with_auditor(
+            &workspace,
+            48,
+            &ClearProcesses,
+            &UntrackedWorkspaces,
+            &SafeCheckout,
+            now,
+        );
+
+        assert!(!clone.exists(), "a fully audited clone is removed");
+        assert_eq!(report.stale_candidates, 1);
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.skipped_safety, 0);
+    }
+
+    #[test]
+    fn workspace_pass_preserves_clone_whose_audit_is_not_safe() {
+        let temp = TempDir::new().unwrap();
+        let workspace = make_workspace_marker(temp.path());
+        let now = SystemTime::now();
+
+        let clone = make_clone_marker(&workspace, ".verify-needle-ebe67029-XxDrWg");
+        make_old(&clone, now);
+
+        let report = sweep_workspace_with_auditor(
+            &workspace,
+            48,
+            &ClearProcesses,
+            &UntrackedWorkspaces,
+            &PreservingCheckout,
+            now,
+        );
+
+        assert!(clone.exists(), "an unpushed clone is preserved");
+        assert_eq!(report.stale_candidates, 1);
+        assert!(report.removed.is_empty());
+        assert_eq!(report.skipped_safety, 1);
+    }
+
+    #[test]
+    fn workspace_pass_preserves_worktree_shaped_candidate() {
+        let temp = TempDir::new().unwrap();
+        let workspace = make_workspace_marker(temp.path());
+        let now = SystemTime::now();
+
+        let worktree = workspace.join(".verify-worktree-abc123");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join(".git"), b"gitdir: /somewhere/else\n").unwrap();
+        make_old(&worktree, now);
+
+        let report = sweep_workspace(&workspace, 48, &ClearProcesses, &UntrackedWorkspaces, now);
+
+        assert!(worktree.exists(), "a worktree's checkout is never removed");
+        assert_eq!(report.stale_candidates, 0);
+        assert_eq!(report.skipped_safety, 1);
+    }
+
+    #[test]
+    fn workspace_pass_reaps_verify_extract_from_git_dir() {
+        let temp = TempDir::new().unwrap();
+        let workspace = make_workspace_marker(temp.path());
+        let now = SystemTime::now();
+        let git_dir = workspace.join(".git");
+
+        // The leak shape from disk-90ad845d: an archive extract improvised
+        // inside the workspace's .git directory.
+        let stale = make_extract(&git_dir, "verify-needle-ebe67029-O9XZEZ");
+        make_old(&stale, now);
+        let fresh = make_extract(&git_dir, "verify-needle-fresh-Ab12Cd");
+        let internal = make_extract(&git_dir, "objects");
+
+        let report = sweep_workspace(&workspace, 48, &ClearProcesses, &UntrackedWorkspaces, now);
+
+        assert!(
+            !stale.exists(),
+            "aged verify extract inside .git is removed"
+        );
+        assert!(fresh.exists());
+        assert!(internal.exists(), "git-internal names never match");
+        assert_eq!(report.stale_candidates, 1);
+        assert_eq!(report.removed.len(), 1);
+    }
+
+    #[test]
+    fn needle_tmp_pass_reaps_verify_extracts_and_keeps_everything_else() {
+        let home = TempDir::new().unwrap();
+        let needle_home = home.path().join(".needle");
+        let tmp = needle_home.join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let now = SystemTime::now();
+
+        let stale_bead = make_extract(&tmp, "needle-1155e547-verify");
+        make_old(&stale_bead, now);
+        let stale_suffix = make_extract(&tmp, "jedarden-ece3fdfa-verify.RWtdnQ");
+        make_old(&stale_suffix, now);
+        let fresh = make_extract(&tmp, "jedarden-fresh-verify.000000");
+        let runtime = make_extract(&tmp, "runtime-state");
+        make_old(&runtime, now);
+        let log_file = tmp.join("bead-8d7688a5-verify.log");
+        fs::write(&log_file, b"log line\n").unwrap();
+
+        let report = completed(
+            sweep_home_roots(home.path(), 48, &ClearProcesses, &SafeCheckout, now).unwrap(),
+        );
+
+        assert!(!stale_bead.exists());
+        assert!(!stale_suffix.exists());
+        assert!(fresh.exists(), "fresh extracts stay");
+        assert!(runtime.exists(), "non-verify names stay");
+        assert!(log_file.exists(), "file entries are never removed");
+
+        let removed: Vec<_> = report.removed.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(
+            removed.len(),
+            2,
+            "exactly the two aged extracts: {removed:?}"
+        );
+        assert!(report.bytes_reclaimed > 0);
+    }
+
+    #[test]
+    fn needle_tmp_pass_preserves_clone_whose_audit_is_not_safe() {
+        let home = TempDir::new().unwrap();
+        let needle_home = home.path().join(".needle");
+        let tmp = needle_home.join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let now = SystemTime::now();
+
+        let clone = make_clone_marker(&tmp, "verify-needle-ebe67029-O9XZEZ");
+        make_old(&clone, now);
+
+        let report = completed(
+            sweep_home_roots(home.path(), 48, &ClearProcesses, &PreservingCheckout, now).unwrap(),
+        );
+
+        assert!(clone.exists(), "an unpushed clone in tmp is preserved");
+        assert!(report.removed.is_empty());
+        assert_eq!(report.skipped_safety, 1);
     }
 
     #[test]
@@ -2410,7 +3022,10 @@ mod tests {
             &workspace,
             0,
             &ClearProcesses,
-            &UntrackedWorkspaces,
+            &WorkspaceSweepAuditors {
+                tracked: &UntrackedWorkspaces,
+                checkout: &SafeCheckout,
+            },
             SystemTime::now(),
         )
         .unwrap_err();
@@ -2525,7 +3140,10 @@ mod tests {
             ],
             48,
             &ClearProcesses,
-            &UntrackedWorkspaces,
+            WorkspaceSweepAuditors {
+                tracked: &UntrackedWorkspaces,
+                checkout: &SafeCheckout,
+            },
             SystemTime::now(),
         )
         .unwrap();
