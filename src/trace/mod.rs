@@ -37,6 +37,7 @@
 //! recognised by retention cleanup and by readers, and nothing migrates
 //! them.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -837,6 +838,73 @@ pub struct TraceCleanupOptions {
     pub prune_local_after_spool: bool,
 }
 
+/// How long an unfinished capture may go untouched before retention treats
+/// it as abandoned. Dispatch streams output into the capture continuously
+/// while an agent runs, and every configured idle/hard timeout bounds a
+/// silent dispatch far below this window, so an unfinished capture with no
+/// file modified for this long has no live writer: its attempt crashed or
+/// was killed before outcome handling could finalize it.
+pub const UNFINISHED_CAPTURE_ABANDONMENT_SECS: u64 = 48 * 60 * 60;
+
+/// Whether a capture's outcome handling never completed. Dispatch writes
+/// `metadata.json` with `started_at` when the agent process ends, and
+/// outcome handling adds `finished_at` afterwards; `started_at` without
+/// `finished_at` is exactly that unfinished window. A capture with no
+/// metadata at all never even reached finalize.
+pub fn capture_is_unfinished(metadata: Option<&TraceMetadata>) -> bool {
+    match metadata {
+        Some(metadata) => metadata.started_at.is_some() && metadata.finished_at.is_none(),
+        None => true,
+    }
+}
+
+/// Whether an unfinished capture has been abandoned: nothing directly
+/// inside it was modified within
+/// [`UNFINISHED_CAPTURE_ABANDONMENT_SECS`] and its owning worker (when the
+/// metadata names one) has no live process. Returns `false` when liveness
+/// cannot be established (unreadable directory, future-skewed clock), so
+/// an ambiguous capture is protected rather than deleted.
+pub fn unfinished_capture_abandoned(
+    path: &Path,
+    owner_worker_id: &str,
+    now: u64,
+    live_worker_ids: &HashSet<String>,
+) -> bool {
+    let Some(latest) = latest_mtime_secs(path) else {
+        return false;
+    };
+    if now.saturating_sub(latest) <= UNFINISHED_CAPTURE_ABANDONMENT_SECS {
+        return false;
+    }
+    let owner_live = !owner_worker_id.is_empty() && live_worker_ids.contains(owner_worker_id);
+    !owner_live
+}
+
+/// Newest modification time among the regular files directly inside
+/// `path`. Symlinks are not followed and subdirectories are not descended
+/// — each attempt directory is its own capture. `None` when the directory
+/// cannot be read, which callers must treat as "possibly live".
+pub(crate) fn latest_mtime_secs(path: &Path) -> Option<u64> {
+    let mut latest: Option<u64> = None;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let secs = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        if let Some(secs) = secs {
+            latest = Some(latest.map_or(secs, |current| current.max(secs)));
+        }
+    }
+    latest
+}
+
 /// Clean up old traces based on retention policy.
 ///
 /// - Failed beads (non-zero exit): delete after the configured failure retention
@@ -861,11 +929,40 @@ pub fn cleanup_traces(
 }
 
 /// Clean up traces with the optional attempt-archive retention gate.
+///
+/// No worker registry is consulted: an unfinished capture is protected by
+/// file activity alone. Use [`cleanup_traces_with_live_workers`] when the
+/// caller knows which workers are alive.
 pub fn cleanup_traces_with_options(
     traces_dir: &Path,
     retention_days_failed: u32,
     retention_days_success: u32,
     options: TraceCleanupOptions,
+) -> Result<TraceCleanupSummary> {
+    cleanup_traces_with_live_workers(
+        traces_dir,
+        retention_days_failed,
+        retention_days_success,
+        options,
+        &HashSet::new(),
+    )
+}
+
+/// Clean up traces with the attempt-archive retention gate and the set of
+/// worker identities whose owning process is currently alive.
+///
+/// A live capture protects itself, never its siblings: an unfinished
+/// capture owned by a live worker stays untouched, while the finalized
+/// captures around it age out under the normal rules. Without a live
+/// owner and beyond [`UNFINISHED_CAPTURE_ABANDONMENT_SECS`] of file
+/// inactivity, an unfinished capture is treated as a failed capture for
+/// retention.
+pub fn cleanup_traces_with_live_workers(
+    traces_dir: &Path,
+    retention_days_failed: u32,
+    retention_days_success: u32,
+    options: TraceCleanupOptions,
+    live_worker_ids: &HashSet<String>,
 ) -> Result<TraceCleanupSummary> {
     let mut summary = TraceCleanupSummary::default();
 
@@ -900,7 +997,8 @@ pub fn cleanup_traces_with_options(
             now,
             retention_days_failed,
             retention_days_success,
-            options,
+            &options,
+            live_worker_ids,
             &mut summary,
         );
 
@@ -915,7 +1013,8 @@ pub fn cleanup_traces_with_options(
                         now,
                         retention_days_failed,
                         retention_days_success,
-                        options,
+                        &options,
+                        live_worker_ids,
                         &mut summary,
                     );
                 }
@@ -948,29 +1047,25 @@ fn apply_retention_to_dir(
     now: u64,
     retention_days_failed: u32,
     retention_days_success: u32,
-    options: TraceCleanupOptions,
+    options: &TraceCleanupOptions,
+    live_worker_ids: &HashSet<String>,
     summary: &mut TraceCleanupSummary,
 ) {
-    // Check metadata.json to determine outcome and age.
+    // Check metadata.json to determine outcome and age. A capture without
+    // any metadata is one whose dispatch died before finalize; it is an
+    // unfinished capture and is handled through the same protection below.
     let metadata_path = path.join("metadata.json");
     let metadata = match std::fs::read(&metadata_path) {
         Ok(bytes) => match serde_json::from_slice::<TraceMetadata>(&bytes) {
-            Ok(metadata) => metadata,
+            Ok(metadata) => Some(metadata),
             Err(_) => {
                 summary.skipped_noncanonical += 1;
                 return;
             }
         },
-        Err(_) => return,
+        Err(_) if metadata_path.exists() => return,
+        Err(_) => None,
     };
-
-    let age_days = now
-        .checked_sub(metadata.captured_at.timestamp().max(0) as u64)
-        .map(|secs| secs / 86400)
-        .unwrap_or(0);
-
-    let is_failed = metadata.exit_code != 0;
-    let is_pruned = metadata.pruned;
 
     // Check if trace data files actually exist before attempting to prune.
     // This prevents counting a trace as "pruned" when the data files were
@@ -987,25 +1082,60 @@ fn apply_retention_to_dir(
     .iter()
     .any(|file| path.join(file).exists());
 
-    let should_delete_before_archive_gate = is_failed && age_days > retention_days_failed as u64;
+    // An unfinished capture — the dispatch crashed or was killed before
+    // outcome handling could finalize it — protects itself while it may
+    // still be live and never its siblings: the finalized captures around
+    // it age out under the normal rules. Once it is abandoned (untouched
+    // beyond the abandonment window with no live owning worker) it is
+    // treated as a failed capture for retention.
+    let unfinished = capture_is_unfinished(metadata.as_ref());
+    if unfinished {
+        let owner = metadata
+            .as_ref()
+            .map_or("", |metadata| metadata.worker_id.as_str());
+        if !unfinished_capture_abandoned(path, owner, now, live_worker_ids) {
+            return;
+        }
+    }
+
+    let is_failed = match &metadata {
+        Some(metadata) => unfinished || metadata.exit_code != 0,
+        None => true,
+    };
+    let is_pruned = metadata.as_ref().is_some_and(|metadata| metadata.pruned);
+    let age_days = match &metadata {
+        Some(metadata) => now
+            .checked_sub(metadata.captured_at.timestamp().max(0) as u64)
+            .map(|secs| secs / 86400)
+            .unwrap_or(0),
+        // No metadata: the newest file activity is the only age signal.
+        None => {
+            let latest = latest_mtime_secs(path).unwrap_or(now);
+            now.saturating_sub(latest) / 86400
+        }
+    };
+
     // A trace marked pruned may still contain data when a prior cleanup was
     // interrupted after updating metadata. Finish removing those files too.
     let archive_gate_open = !options.archive_enabled
         || !options.prune_local_after_spool
         || path.join("spooled.json").is_file();
-    let should_delete = should_delete_before_archive_gate && archive_gate_open;
+    let should_delete =
+        is_failed && age_days > u64::from(retention_days_failed) && archive_gate_open;
     let should_prune = !is_failed
         && has_data_files
-        && age_days > retention_days_success as u64
+        && age_days > u64::from(retention_days_success)
         && archive_gate_open;
 
     // Fix up metadata for traces that were partially pruned (files gone
-    // but metadata not updated). This prevents infinite loops.
+    // but metadata not updated). This prevents infinite loops. Unfinished
+    // captures are never marked pruned; they are deleted whole or skipped.
     if archive_gate_open
+        && !unfinished
         && !is_failed
         && !is_pruned
         && !has_data_files
-        && age_days > retention_days_success as u64
+        && age_days > u64::from(retention_days_success)
     {
         if let Err(e) = fix_pruned_metadata(path) {
             tracing::debug!(
@@ -1017,6 +1147,12 @@ fn apply_retention_to_dir(
     }
 
     if should_delete {
+        if metadata.is_none() && !has_data_files {
+            // Nothing to remove from a metadata-less capture without
+            // capture data; the empty-directory pass reaps the shell if
+            // it holds nothing else.
+            return;
+        }
         if contains_subdirectories(path) {
             // Mixed layout: the directory also holds attempt captures (and
             // possibly the bead journal), each retained on its own age. A
@@ -2807,8 +2943,16 @@ mod tests {
         write_invalid(&invalid_flat);
         let failed_attempt = stage_attempt(&invalid_flat, "attempt-valid", 1, 31);
 
-        let preview =
-            crate::trace_retention::sweep_traces(&traces_dir, 30, 7, false, false, true).unwrap();
+        let preview = crate::trace_retention::sweep_traces(
+            &traces_dir,
+            30,
+            7,
+            false,
+            false,
+            &std::collections::HashSet::new(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             (
                 preview.traces_pruned,
@@ -2822,8 +2966,16 @@ mod tests {
             b"preserve this trace"
         );
 
-        let actual =
-            crate::trace_retention::sweep_traces(&traces_dir, 30, 7, false, false, false).unwrap();
+        let actual = crate::trace_retention::sweep_traces(
+            &traces_dir,
+            30,
+            7,
+            false,
+            false,
+            &std::collections::HashSet::new(),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             (
                 actual.traces_pruned,

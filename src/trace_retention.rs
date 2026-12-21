@@ -2,9 +2,14 @@
 //!
 //! The normal Mend strand cleans traces while a workspace is active.  This
 //! module supplies the complementary operator-facing sweep: discover real
-//! `.beads` workspaces in a deterministic order, skip any workspace with a
-//! live worker or unfinished capture, and delegate eligible mutations to the
-//! canonical trace cleanup implementation.
+//! `.beads` workspaces in a deterministic order, skip workspaces whose
+//! worker is live, and delegate eligible mutations to the canonical trace
+//! cleanup implementation. A live (unfinished) capture protects itself, not
+//! its workspace: one abandoned capture — a crashed or killed attempt whose
+//! outcome handling never ran — no longer blocks pruning of the finalized
+//! captures around it, because both the plan and the executor classify
+//! unfinished captures per directory and treat an abandoned one as a
+//! failed capture for retention.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -18,7 +23,10 @@ use serde::Serialize;
 use crate::config::{CliOverrides, Config, ConfigLoader};
 use crate::registry::{is_pid_alive, Registry};
 use crate::state_dir;
-use crate::trace::{cleanup_traces_with_options, TraceCleanupOptions, TraceMetadata};
+use crate::trace::{
+    capture_is_unfinished, cleanup_traces_with_live_workers, latest_mtime_secs,
+    unfinished_capture_abandoned, TraceCleanupOptions, TraceMetadata,
+};
 
 const CAPTURE_FILES: [&str; 5] = [
     "trace.jsonl",
@@ -45,6 +53,13 @@ pub struct SweepSummary {
     pub workspaces_seen: u64,
     pub workspaces_swept: u64,
     pub workspaces_skipped_active: u64,
+    /// Workspaces skipped because an unfinished capture might be live.
+    ///
+    /// Retention now classifies unfinished captures per directory: a live
+    /// capture protects itself while the finalized captures around it age
+    /// out, so a workspace is never skipped for containing one and this
+    /// counter stays at zero. The field is kept for the JSON schema
+    /// consumers (timers, disk-steward beads) that read it.
     pub workspaces_skipped_live_capture: u64,
     pub skipped_noncanonical: u64,
     pub traces_pruned: u64,
@@ -55,7 +70,6 @@ pub struct SweepSummary {
 
 #[derive(Debug, Default)]
 pub(crate) struct WorkspacePlan {
-    active_capture: bool,
     pub(crate) skipped_noncanonical: u64,
     pub(crate) traces_pruned: u64,
     pub(crate) traces_deleted: u64,
@@ -66,7 +80,7 @@ pub(crate) struct WorkspacePlan {
 pub fn sweep(root: &Path, explicit_workspaces: &[PathBuf], dry_run: bool) -> Result<SweepSummary> {
     let (root_config, _) = ConfigLoader::load_resolved(root, CliOverrides::default())?;
     state_dir::set_configured(root_config.paths.state_dir.clone());
-    let live_workspaces = live_worker_workspaces(&root_config)?;
+    let (live_workspaces, live_worker_ids) = live_worker_workspaces(&root_config)?;
     let (workspaces, discovery_errors) = if explicit_workspaces.is_empty() {
         discover_workspaces_report(root)?
     } else {
@@ -93,11 +107,8 @@ pub fn sweep(root: &Path, explicit_workspaces: &[PathBuf], dry_run: bool) -> Res
             continue;
         }
 
-        let result = sweep_workspace(&workspace_identity, dry_run);
+        let result = sweep_workspace(&workspace_identity, &live_worker_ids, dry_run);
         match result {
-            Ok(plan) if plan.active_capture => {
-                summary.workspaces_skipped_live_capture += 1;
-            }
             Ok(plan) => {
                 summary.workspaces_swept += 1;
                 summary.traces_pruned += plan.traces_pruned;
@@ -187,20 +198,26 @@ fn sorted_entries(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-fn live_worker_workspaces(config: &Config) -> Result<HashSet<PathBuf>> {
+fn live_worker_workspaces(config: &Config) -> Result<(HashSet<PathBuf>, HashSet<String>)> {
     let registry = Registry::new(&state_dir::root_for(&config.workspace.home).join("state"));
     let mut live = HashSet::new();
+    let mut live_ids = HashSet::new();
     for worker in registry.list_all()? {
         if is_pid_alive(worker.pid) {
             if let Some(workspace) = real_path(&worker.workspace) {
                 live.insert(workspace);
             }
+            live_ids.insert(worker.id);
         }
     }
-    Ok(live)
+    Ok((live, live_ids))
 }
 
-fn sweep_workspace(workspace: &Path, dry_run: bool) -> Result<WorkspacePlan> {
+fn sweep_workspace(
+    workspace: &Path,
+    live_worker_ids: &HashSet<String>,
+    dry_run: bool,
+) -> Result<WorkspacePlan> {
     let (config, _) = ConfigLoader::load_resolved(workspace, CliOverrides::default())?;
     let traces_dir = workspace.join(".beads").join("traces");
     if !is_real_dir(&traces_dir) {
@@ -213,6 +230,7 @@ fn sweep_workspace(workspace: &Path, dry_run: bool) -> Result<WorkspacePlan> {
         config.strands.learning.trace_retention_success_days,
         config.attempt_archive.enabled,
         config.attempt_archive.prune_local_after_spool,
+        live_worker_ids,
         dry_run,
     )
 }
@@ -223,6 +241,7 @@ pub(crate) fn sweep_traces(
     retention_days_success: u32,
     archive_enabled: bool,
     prune_local_after_spool: bool,
+    live_worker_ids: &HashSet<String>,
     dry_run: bool,
 ) -> Result<WorkspacePlan> {
     // A dry run is read-only, including its coordination behavior: creating a
@@ -235,24 +254,25 @@ pub(crate) fn sweep_traces(
             retention_days_success,
             archive_enabled,
             prune_local_after_spool,
+            live_worker_ids,
         );
     }
 
     let lock = retention_lock(traces_dir)?;
-    let plan = plan_workspace(
+    // The plan pass validates the tree (symlink rejection) and estimates
+    // the reclaimable bytes for dry runs; the executor below re-derives the
+    // applied counts from its own mutations.
+    plan_workspace(
         traces_dir,
         retention_days_failed,
         retention_days_success,
         archive_enabled,
         prune_local_after_spool,
+        live_worker_ids,
     )?;
-    if plan.active_capture {
-        drop(lock);
-        return Ok(plan);
-    }
 
     let before = directory_bytes(traces_dir)?;
-    let cleanup = cleanup_traces_with_options(
+    let cleanup = cleanup_traces_with_live_workers(
         traces_dir,
         retention_days_failed,
         retention_days_success,
@@ -260,12 +280,12 @@ pub(crate) fn sweep_traces(
             archive_enabled,
             prune_local_after_spool,
         },
+        live_worker_ids,
     )?;
     let after = directory_bytes(traces_dir)?;
     drop(lock);
 
     Ok(WorkspacePlan {
-        active_capture: false,
         traces_pruned: u64::from(cleanup.traces_pruned),
         traces_deleted: u64::from(cleanup.traces_deleted),
         skipped_noncanonical: u64::from(cleanup.skipped_noncanonical),
@@ -286,19 +306,38 @@ fn retention_lock(traces_dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Sweep-wide parameters shared by every capture inspection in one
+/// workspace pass.
+struct CaptureContext<'a> {
+    now: u64,
+    retention_days_failed: u32,
+    retention_days_success: u32,
+    /// Whether `prune_local_after_spool` requires a `spooled.json` marker
+    /// before any capture may be deleted.
+    archive_gate_required: bool,
+    live_worker_ids: &'a HashSet<String>,
+}
+
 fn plan_workspace(
     traces_dir: &Path,
     retention_days_failed: u32,
     retention_days_success: u32,
     archive_enabled: bool,
     prune_local_after_spool: bool,
+    live_worker_ids: &HashSet<String>,
 ) -> Result<WorkspacePlan> {
     reject_symlinks(traces_dir)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let archive_gate_required = archive_enabled && prune_local_after_spool;
+    let ctx = CaptureContext {
+        now,
+        retention_days_failed,
+        retention_days_success,
+        archive_gate_required: archive_enabled && prune_local_after_spool,
+        live_worker_ids,
+    };
     let mut plan = WorkspacePlan::default();
 
     for bead_dir in sorted_entries(traces_dir)? {
@@ -309,30 +348,14 @@ fn plan_workspace(
             continue;
         }
 
-        inspect_capture(
-            &bead_dir,
-            true,
-            now,
-            retention_days_failed,
-            retention_days_success,
-            archive_gate_required,
-            &mut plan,
-        )?;
+        inspect_capture(&bead_dir, true, &ctx, &mut plan)?;
 
         for attempt_dir in sorted_entries(&bead_dir)? {
             if is_symlink(&attempt_dir) {
                 anyhow::bail!("trace tree contains a symlink");
             }
             if is_real_dir(&attempt_dir) {
-                inspect_capture(
-                    &attempt_dir,
-                    false,
-                    now,
-                    retention_days_failed,
-                    retention_days_success,
-                    archive_gate_required,
-                    &mut plan,
-                )?;
+                inspect_capture(&attempt_dir, false, &ctx, &mut plan)?;
             }
         }
     }
@@ -342,44 +365,66 @@ fn plan_workspace(
 fn inspect_capture(
     path: &Path,
     has_attempt_children: bool,
-    now: u64,
-    retention_days_failed: u32,
-    retention_days_success: u32,
-    archive_gate_required: bool,
+    ctx: &CaptureContext<'_>,
     plan: &mut WorkspacePlan,
 ) -> Result<()> {
     let metadata_path = path.join("metadata.json");
-    if !is_real_file(&metadata_path) {
-        if capture_has_data(path)? {
-            plan.active_capture = true;
-        }
-        return Ok(());
-    }
-    let metadata_bytes = fs::read(&metadata_path).context("failed to read trace metadata")?;
-    let metadata: TraceMetadata = match serde_json::from_slice(&metadata_bytes) {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            plan.skipped_noncanonical += 1;
-            return Ok(());
+    let metadata: Option<TraceMetadata> = if !is_real_file(&metadata_path) {
+        None
+    } else {
+        let metadata_bytes = fs::read(&metadata_path).context("failed to read trace metadata")?;
+        match serde_json::from_slice(&metadata_bytes) {
+            Ok(metadata) => Some(metadata),
+            Err(_) => {
+                plan.skipped_noncanonical += 1;
+                return Ok(());
+            }
         }
     };
 
-    // Dispatch writes metadata before outcome handling adds finished_at.  A
-    // scheduled sweep must never touch that live capture, even if its worker
-    // registration disappeared between scans.
-    if metadata.started_at.is_some() && metadata.finished_at.is_none() {
-        plan.active_capture = true;
-        return Ok(());
+    // A live capture protects itself, never its workspace: an unfinished
+    // capture — metadata absent while data exists (the dispatch died before
+    // finalize), or started_at recorded without finished_at (outcome
+    // handling never ran) — is skipped here but no longer blocks the
+    // finalized captures around it. Once it is abandoned (untouched beyond
+    // the abandonment window with no live owning worker) it is treated as a
+    // failed capture for retention.
+    let unfinished = capture_is_unfinished(metadata.as_ref());
+    if unfinished {
+        let has_data = capture_has_data(path)?;
+        if metadata.is_none() && !has_data {
+            return Ok(());
+        }
+        let owner = metadata
+            .as_ref()
+            .map_or("", |metadata| metadata.worker_id.as_str());
+        if !unfinished_capture_abandoned(path, owner, ctx.now, ctx.live_worker_ids) {
+            return Ok(());
+        }
     }
 
-    let age_days = now.saturating_sub(metadata.captured_at.timestamp().max(0) as u64) / 86_400;
-    let archive_gate_open = !archive_gate_required || is_real_file(&path.join("spooled.json"));
-    let failed = metadata.exit_code != 0;
+    let age_days = match &metadata {
+        Some(metadata) => {
+            ctx.now
+                .saturating_sub(metadata.captured_at.timestamp().max(0) as u64)
+                / 86_400
+        }
+        // No metadata: the newest file activity is the only age signal.
+        None => {
+            let latest = latest_mtime_secs(path).unwrap_or(ctx.now);
+            ctx.now.saturating_sub(latest) / 86_400
+        }
+    };
+    let archive_gate_open = !ctx.archive_gate_required || is_real_file(&path.join("spooled.json"));
+    let failed = match &metadata {
+        Some(metadata) => unfinished || metadata.exit_code != 0,
+        None => true,
+    };
     let has_data = capture_has_data(path)?;
     if !archive_gate_open {
         return Ok(());
     }
-    if failed && age_days > u64::from(retention_days_failed) {
+    if failed && age_days > u64::from(ctx.retention_days_failed) {
         plan.traces_deleted += 1;
         plan.bytes_reclaimable = plan
             .bytes_reclaimable
@@ -388,7 +433,7 @@ fn inspect_capture(
             } else {
                 directory_bytes(path)?
             });
-    } else if !failed && has_data && age_days > u64::from(retention_days_success) {
+    } else if !failed && has_data && age_days > u64::from(ctx.retention_days_success) {
         plan.traces_pruned += 1;
         plan.bytes_reclaimable = plan
             .bytes_reclaimable
@@ -476,4 +521,420 @@ fn reject_symlinks(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::LazyLock;
+
+    use chrono::{Duration, Utc};
+    use filetime::{set_file_mtime, FileTime};
+    use tempfile::TempDir;
+
+    use super::sweep_traces;
+    use crate::trace::{
+        cleanup_traces_with_live_workers, TraceCleanupOptions, TraceMetadata, STDOUT_FILE,
+    };
+    use crate::types::BeadId;
+
+    static NO_LIVE_WORKERS: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn finished_success_metadata(age_days: u64) -> TraceMetadata {
+        let captured_at = Utc::now() - Duration::days(age_days as i64);
+        TraceMetadata {
+            bead_id: BeadId::from("needle-test"),
+            worker_id: "needle-test-worker".to_string(),
+            exit_code: 0,
+            captured_at,
+            started_at: Some(captured_at),
+            finished_at: Some(captured_at + Duration::hours(1)),
+            ..TraceMetadata::default()
+        }
+    }
+
+    fn unfinished_metadata(worker_id: &str, age_days: u64) -> TraceMetadata {
+        let started_at = Utc::now() - Duration::days(age_days as i64);
+        TraceMetadata {
+            bead_id: BeadId::from("needle-test"),
+            worker_id: worker_id.to_string(),
+            exit_code: 0,
+            captured_at: started_at,
+            started_at: Some(started_at),
+            finished_at: None,
+            ..TraceMetadata::default()
+        }
+    }
+
+    /// Create `<traces>/<bead>/<attempt>/` with stdout.txt and metadata.json
+    /// from `metadata`, aging every file `mtime_age_days` into the past.
+    fn stage_attempt(
+        traces_dir: &Path,
+        bead: &str,
+        attempt: &str,
+        metadata: &TraceMetadata,
+        mtime_age_days: u64,
+    ) -> std::path::PathBuf {
+        let dir = traces_dir.join(bead).join(attempt);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STDOUT_FILE), "captured stdout\n").unwrap();
+        std::fs::write(
+            dir.join("metadata.json"),
+            serde_json::to_string_pretty(metadata).unwrap(),
+        )
+        .unwrap();
+        age_files(&dir, mtime_age_days);
+        dir
+    }
+
+    fn age_files(dir: &Path, days: u64) {
+        let time = FileTime::from_unix_time((now_secs().saturating_sub(days * 86_400)) as i64, 0);
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            set_file_mtime(entry.path(), time).unwrap();
+        }
+    }
+
+    fn default_options() -> TraceCleanupOptions {
+        TraceCleanupOptions::default()
+    }
+
+    /// The core regression: one unfinished capture must protect only itself.
+    /// A finalized successful capture past its retention in the same tree is
+    /// still pruned.
+    #[test]
+    fn trace_retention_prunes_finalized_sibling_of_fresh_unfinished_capture() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+
+        let finished = stage_attempt(
+            &traces_dir,
+            "needle-old",
+            "attempt-old",
+            &finished_success_metadata(3),
+            3,
+        );
+        // A capture with data but no metadata.json: a dispatch that has not
+        // reached finalize yet, freshly active.
+        let live = traces_dir.join("needle-live").join("attempt-live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(STDOUT_FILE), "streaming\n").unwrap();
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+
+        assert_eq!(summary.traces_pruned, 1);
+        assert!(!finished.join(STDOUT_FILE).exists());
+        assert!(finished.join("metadata.json").exists());
+        assert!(
+            live.join(STDOUT_FILE).exists(),
+            "the fresh unfinished capture must be untouched"
+        );
+    }
+
+    /// The same protection through the scheduled sweep's read-only plan: the
+    /// workspace is no longer skipped, the live capture is simply not
+    /// counted, and nothing is mutated.
+    #[test]
+    fn trace_retention_dry_run_plans_prune_despite_fresh_unfinished_capture() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        stage_attempt(
+            &traces_dir,
+            "needle-old",
+            "attempt-old",
+            &finished_success_metadata(3),
+            3,
+        );
+        let live = traces_dir.join("needle-live").join("attempt-live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(STDOUT_FILE), "streaming\n").unwrap();
+
+        let plan = sweep_traces(&traces_dir, 7, 1, false, false, &NO_LIVE_WORKERS, true).unwrap();
+
+        assert_eq!(plan.traces_pruned, 1);
+        assert_eq!(plan.traces_deleted, 0);
+        assert!(live.join(STDOUT_FILE).exists());
+        assert!(
+            traces_dir
+                .join("needle-old")
+                .join("attempt-old")
+                .join(STDOUT_FILE)
+                .exists(),
+            "a dry run must not mutate anything"
+        );
+    }
+
+    /// A started-at-without-finished_at capture beyond the abandonment
+    /// window with no live owner is treated as a failed capture: deleted
+    /// after the *failed* retention, not the success one — and a fresh one
+    /// is left alone regardless of its recorded start date.
+    #[test]
+    fn trace_retention_abandoned_started_capture_uses_failed_retention() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let abandoned = stage_attempt(
+            &traces_dir,
+            "needle-crashed",
+            "attempt-crashed",
+            &unfinished_metadata("needle-dead-worker", 30),
+            30,
+        );
+        let active = stage_attempt(
+            &traces_dir,
+            "needle-active",
+            "attempt-active",
+            &unfinished_metadata("needle-dead-worker", 30),
+            0,
+        );
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+
+        assert_eq!(summary.traces_deleted, 1);
+        assert!(!abandoned.exists(), "abandoned capture is deleted");
+        assert!(
+            active.exists(),
+            "a recently-active unfinished capture is still live"
+        );
+    }
+
+    /// A capture whose dispatch died before finalize (data, no metadata)
+    /// is deleted under failed retention once abandoned — it is not
+    /// skipped forever, and not counted as noncanonical.
+    #[test]
+    fn trace_retention_abandoned_data_without_metadata_is_deleted() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let dir = traces_dir.join("needle-orphan").join("attempt-orphan");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STDOUT_FILE), "partial stdout\n").unwrap();
+        std::fs::write(dir.join("trace.jsonl"), "{\"event\":1}\n").unwrap();
+        age_files(&dir, 30);
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+
+        assert_eq!(summary.traces_deleted, 1);
+        assert_eq!(summary.skipped_noncanonical, 0);
+        assert!(!dir.exists());
+    }
+
+    /// The live-worker bound: an untouched-but-recently-owned unfinished
+    /// capture survives when its owner is alive, and is cleaned once the
+    /// owner is gone.
+    #[test]
+    fn trace_retention_live_worker_protects_stale_unfinished_capture() {
+        let metadata = unfinished_metadata("needle-live-1", 30);
+
+        let protected_temp = TempDir::new().unwrap();
+        let protected_traces = protected_temp.path().join("traces");
+        let protected = stage_attempt(
+            &protected_traces,
+            "needle-owned",
+            "attempt-owned",
+            &metadata,
+            30,
+        );
+        let mut live = HashSet::new();
+        live.insert("needle-live-1".to_string());
+        let summary =
+            cleanup_traces_with_live_workers(&protected_traces, 7, 1, default_options(), &live)
+                .unwrap();
+        assert_eq!(summary.traces_deleted, 0);
+        assert!(protected.exists());
+
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let dir = stage_attempt(&traces_dir, "needle-owned", "attempt-owned", &metadata, 30);
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(summary.traces_deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    /// Fresh file activity beats a stale recorded start: a capture whose
+    /// metadata says it began 30 days ago but whose files are being written
+    /// right now is live and protected.
+    #[test]
+    fn trace_retention_fresh_file_activity_protects_unfinished_capture() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let dir = stage_attempt(
+            &traces_dir,
+            "needle-streaming",
+            "attempt-streaming",
+            &unfinished_metadata("needle-dead-worker", 30),
+            30,
+        );
+        // The streaming writer keeps appending after the old start.
+        std::fs::write(dir.join(STDOUT_FILE), "newer stream data\n").unwrap();
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+
+        assert_eq!(summary.traces_deleted, 0);
+        assert_eq!(summary.traces_pruned, 0);
+        assert!(dir.join(STDOUT_FILE).exists());
+    }
+
+    /// Legacy flat layout: a bead-level capture without metadata aging out
+    /// beside a live attempt directory takes only its own flat files; the
+    /// attempt directory and the bead shell survive for the live capture.
+    #[test]
+    fn trace_retention_abandoned_flat_capture_beside_live_attempt_is_deleted_alone() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let bead = traces_dir.join("needle-mixed");
+        std::fs::create_dir_all(&bead).unwrap();
+        std::fs::write(bead.join(STDOUT_FILE), "legacy flat stdout\n").unwrap();
+        std::fs::write(bead.join("trace.jsonl"), "{\"event\":\"legacy\"}\n").unwrap();
+        age_files(&bead, 30);
+        let live_attempt = bead.join("attempt-live");
+        std::fs::create_dir_all(&live_attempt).unwrap();
+        std::fs::write(live_attempt.join(STDOUT_FILE), "streaming\n").unwrap();
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+
+        assert_eq!(summary.traces_deleted, 1);
+        assert!(!bead.join(STDOUT_FILE).exists());
+        assert!(!bead.join("trace.jsonl").exists());
+        assert!(
+            live_attempt.join(STDOUT_FILE).exists(),
+            "the live attempt sibling must be untouched"
+        );
+    }
+
+    /// The archive spool gate still applies to abandoned captures: without
+    /// a spooled marker the capture waits; with one it is reclaimed.
+    #[test]
+    fn trace_retention_archive_gate_still_blocks_abandoned_capture() {
+        let metadata = unfinished_metadata("needle-dead-worker", 30);
+
+        let blocked_temp = TempDir::new().unwrap();
+        let blocked_traces = blocked_temp.path().join("traces");
+        let blocked = stage_attempt(
+            &blocked_traces,
+            "needle-spool",
+            "attempt-unspooled",
+            &metadata,
+            30,
+        );
+        let summary = cleanup_traces_with_live_workers(
+            &blocked_traces,
+            7,
+            1,
+            TraceCleanupOptions {
+                archive_enabled: true,
+                prune_local_after_spool: true,
+            },
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(summary.traces_deleted, 0);
+        assert!(blocked.exists());
+
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let dir = stage_attempt(
+            &traces_dir,
+            "needle-spool",
+            "attempt-spooled",
+            &metadata,
+            30,
+        );
+        std::fs::write(dir.join("spooled.json"), "{}\n").unwrap();
+        // The spool marker is as old as the capture: fresh spool activity
+        // would keep the capture protected, which the previous half covers.
+        age_files(&dir, 30);
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            TraceCleanupOptions {
+                archive_enabled: true,
+                prune_local_after_spool: true,
+            },
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(summary.traces_deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    /// Finished captures keep their existing rules across the refactor: a
+    /// finalized failure is deleted after the failed retention, and the
+    /// planner's counts agree with the executor's.
+    #[test]
+    fn trace_retention_finished_failed_capture_still_deleted_and_plan_agrees() {
+        let temp = TempDir::new().unwrap();
+        let traces_dir = temp.path().join("traces");
+        let mut metadata = finished_success_metadata(30);
+        metadata.exit_code = 1;
+        let dir = stage_attempt(
+            &traces_dir,
+            "needle-failed",
+            "attempt-failed",
+            &metadata,
+            30,
+        );
+
+        let plan = sweep_traces(&traces_dir, 7, 1, false, false, &NO_LIVE_WORKERS, true).unwrap();
+        assert_eq!(plan.traces_deleted, 1);
+
+        let summary = cleanup_traces_with_live_workers(
+            &traces_dir,
+            7,
+            1,
+            default_options(),
+            &NO_LIVE_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(summary.traces_deleted, 1);
+        assert!(!dir.exists());
+    }
 }

@@ -531,7 +531,16 @@ version = 1
 # only absent paths, and the host marker always names a host. Raised +6 so
 # concurrent workers' in-flight unit tests stay under the ceiling while
 # they land.
-max_tests = 4384
+# +9 abandoned-capture trace retention regressions (needle-3aac5c1b): the
+# sweep_traces planner is pub(crate), so only the unit tier can drive it,
+# and the executor tests share the same fixture helpers over real file
+# mtimes. The suite proves a live capture protects itself and not its
+# workspace, an abandoned unfinished capture (dead owner, 48h untouched)
+# takes failed retention, data-without-metadata is no longer skipped
+# forever, the archive spool gate still blocks, and finished captures keep
+# their existing rules. Raised +14 so concurrent workers' in-flight unit
+# tests stay under the ceiling while they land.
+max_tests = 4398
 
 [tier_budget]
 # +1 source-level guard for in-process Worker/Explore isolation

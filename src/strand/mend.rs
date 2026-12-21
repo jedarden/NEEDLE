@@ -22,9 +22,9 @@ use crate::health::{
 };
 use crate::learning::LearningsFile;
 use crate::peer::PeerMonitor;
-use crate::registry::{Registry, WorkerEntry};
+use crate::registry::{is_pid_alive, Registry, WorkerEntry};
 use crate::telemetry::{EventKind, Telemetry};
-use crate::trace::{cleanup_traces_with_options, TraceCleanupOptions};
+use crate::trace::{cleanup_traces_with_live_workers, TraceCleanupOptions};
 use crate::types::{Bead, BeadId, BeadStatus, ClaimStatus, StrandError, StrandResult};
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2471,7 +2471,28 @@ impl MendStrand {
             return Ok(());
         }
 
-        match cleanup_traces_with_options(
+        // Worker identities whose owning process is alive. An unfinished
+        // capture owned by one of them stays protected while its siblings
+        // age out; an abandoned capture (dead owner, untouched beyond the
+        // abandonment window) is treated as a failed capture for retention.
+        // A registry read failure must not disable cleanup: the file-
+        // activity bound alone still protects any plausibly-live capture.
+        let live_worker_ids: HashSet<String> = self
+            .registry
+            .list_all()
+            .map(|workers| {
+                workers
+                    .into_iter()
+                    .filter(|worker| is_pid_alive(worker.pid))
+                    .map(|worker| worker.id)
+                    .collect()
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "mend: registry unavailable for trace retention liveness");
+                HashSet::new()
+            });
+
+        match cleanup_traces_with_live_workers(
             &self.traces_dir,
             self.trace_retention_failed_days,
             self.trace_retention_success_days,
@@ -2479,6 +2500,7 @@ impl MendStrand {
                 archive_enabled: self.attempt_archive_enabled,
                 prune_local_after_spool: self.prune_local_after_spool,
             },
+            &live_worker_ids,
         ) {
             Ok(cleanup_summary) => {
                 summary.traces_pruned = cleanup_summary.traces_pruned;
