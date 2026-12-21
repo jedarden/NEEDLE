@@ -45,6 +45,10 @@ const STARVATION_EVENT_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const STARVATION_EVENT_MAX_FILES: usize = 8;
 const STARVATION_EVENT_MAX_ROTATED_FILES: usize = STARVATION_EVENT_MAX_FILES - 1;
 
+/// Keep each workspace's Pluck stream to two small files. The starvation
+/// snapshot stream has its own retention policy above.
+const PLUCK_DIAGNOSTIC_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Constraint relaxation level used when the normal ready query is empty.
 ///
 /// The current bead-store abstraction does not expose a separate priority
@@ -1005,20 +1009,9 @@ fn write_pluck_diagnostic(
         per_bead_exclusions,
     };
 
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&diagnostic_path)
-        .with_context(|| {
-            format!(
-                "failed to open pluck diagnostics file: {}",
-                diagnostic_path.display()
-            )
-        })?;
-
-    use std::io::Write;
-    writeln!(file, "{}", serde_json::to_string(&diagnostic)?)?;
-    file.sync_all()?;
+    let mut record = serde_json::to_vec(&diagnostic)?;
+    record.push(b'\n');
+    append_bounded_pluck_diagnostic(&diagnostic_path, &record, PLUCK_DIAGNOSTIC_MAX_BYTES)?;
 
     tracing::debug!(
         path = %diagnostic_path.display(),
@@ -1030,6 +1023,96 @@ fn write_pluck_diagnostic(
     );
 
     Ok(())
+}
+
+/// Serialize rotation and writes across workers using a stable lock path.
+/// A pre-existing oversized stream is set aside for operator disposition at
+/// the next write, rather than being renamed into a retained segment.
+fn append_bounded_pluck_diagnostic(path: &Path, record: &[u8], max_bytes: u64) -> Result<()> {
+    anyhow::ensure!(
+        record.len() as u64 <= max_bytes,
+        "pluck diagnostic record exceeds file limit"
+    );
+    let rotated_path = path.with_extension("json.1");
+    let legacy_path = path.with_extension("json.legacy");
+    let lock_path = path.with_extension("json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "failed to open pluck diagnostics lock: {}",
+                lock_path.display()
+            )
+        })?;
+    fs2::FileExt::lock_exclusive(&lock_file)
+        .with_context(|| format!("failed to lock pluck diagnostics: {}", lock_path.display()))?;
+
+    let write_result = (|| -> Result<()> {
+        let active_size = match std::fs::metadata(path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect pluck diagnostics: {}", path.display())
+                })
+            }
+        };
+        if active_size.saturating_add(record.len() as u64) > max_bytes {
+            if active_size > max_bytes {
+                anyhow::ensure!(
+                    !legacy_path.exists(),
+                    "oversized pluck diagnostics cannot be preserved: legacy file already exists at {}",
+                    legacy_path.display()
+                );
+            }
+            match std::fs::remove_file(&rotated_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to remove old pluck diagnostics: {}",
+                            rotated_path.display()
+                        )
+                    })
+                }
+            }
+            if active_size > max_bytes {
+                std::fs::rename(path, &legacy_path).with_context(|| {
+                    format!(
+                        "failed to preserve oversized pluck diagnostics: {}",
+                        path.display()
+                    )
+                })?;
+            } else if active_size > 0 {
+                std::fs::rename(path, &rotated_path).with_context(|| {
+                    format!("failed to rotate pluck diagnostics: {}", path.display())
+                })?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open pluck diagnostics: {}", path.display()))?;
+        file.write_all(record)
+            .with_context(|| format!("failed to write pluck diagnostics: {}", path.display()))?;
+        file.sync_data()
+            .with_context(|| format!("failed to persist pluck diagnostics: {}", path.display()))?;
+        Ok(())
+    })();
+    let unlock_result = fs2::FileExt::unlock(&lock_file).with_context(|| {
+        format!(
+            "failed to unlock pluck diagnostics: {}",
+            lock_path.display()
+        )
+    });
+    write_result?;
+    unlock_result
 }
 
 /// Extract workspace path from beads, handling NULL/empty workspace columns.
@@ -3718,6 +3801,47 @@ mod tests {
     use anyhow::Result;
     use chrono::{TimeZone, Utc};
     use std::path::PathBuf;
+
+    #[test]
+    fn pluck_diagnostics_stay_bounded_and_keep_complete_recent_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluck-diagnostics.json");
+        let rotated = path.with_extension("json.1");
+        let max_bytes = 32;
+
+        for index in 0..20 {
+            let record = format!("{{\"index\":{index}}}\n");
+            append_bounded_pluck_diagnostic(&path, record.as_bytes(), max_bytes).unwrap();
+            let active = std::fs::read_to_string(&path).unwrap();
+            let old = std::fs::read_to_string(&rotated).unwrap_or_default();
+            assert!(active.len() as u64 <= max_bytes);
+            assert!(old.len() as u64 <= max_bytes);
+            assert!(active.ends_with(&record));
+            for line in active.lines().chain(old.lines()) {
+                assert!(serde_json::from_str::<serde_json::Value>(line).is_ok());
+            }
+        }
+
+        // Legacy unbounded files remain available for operator disposition.
+        std::fs::write(&path, vec![b'x'; 100]).unwrap();
+        append_bounded_pluck_diagnostic(&path, b"{\"index\":20}\n", max_bytes).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= max_bytes);
+        assert!(!rotated.exists());
+        assert_eq!(
+            std::fs::metadata(path.with_extension("json.legacy"))
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(
+            std::fs::read(path.with_extension("json.legacy")).unwrap(),
+            vec![b'x'; 100]
+        );
+
+        let current = std::fs::read(&path).unwrap();
+        assert!(append_bounded_pluck_diagnostic(&path, &[b'x'; 33], max_bytes).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+    }
 
     /// In-memory bead store for testing.
     struct MemoryStore {
