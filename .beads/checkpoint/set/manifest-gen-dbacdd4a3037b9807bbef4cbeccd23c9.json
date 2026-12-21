@@ -7,11 +7,11 @@
     "shard_split": 98304,
     "shard_target": 32768
   },
-  "created_at": "2026-12-21T00:53:45.090444321Z",
-  "event_count": 42886,
+  "created_at": "2026-12-21T12:48:04.401237247Z",
+  "event_count": 42888,
   "format": "checkpoint-set-v2",
   "issue_count": 3460,
-  "max_local_ingestion_sequence": 42886,
+  "max_local_ingestion_sequence": 42888,
   "profile": "native-v1",
   "receipt_count": 0,
   "redaction_record_count": 24,
@@ -6003,13 +6003,13 @@
       "sha256": "7cfb1e5f173c3b20d51a49161ea6a84ad99a248cf5106d92ee367db9452a267f"
     },
     {
-      "byte_length": 40988,
+      "byte_length": 41025,
       "class": "issue",
       "has_oversize_records": false,
-      "path": "set/shard/682d4424de1f9949dee9883ce125721cbfb280a014a38fc92d6cb55d5af56301.jsonl",
+      "path": "set/shard/ffa24d073a69d16b53c6abe903cbedc2967c767918bb4cd2594a631d49084c14.jsonl",
       "prefix": "needle-54",
       "record_count": 14,
-      "sha256": "682d4424de1f9949dee9883ce125721cbfb280a014a38fc92d6cb55d5af56301"
+      "sha256": "ffa24d073a69d16b53c6abe903cbedc2967c767918bb4cd2594a631d49084c14"
     },
     {
       "byte_length": 42061,
@@ -6237,13 +6237,13 @@
       "sha256": "5671fa645bbf1eaf2cb222ca48e072b0350ca8ee43f5b054c64516797c9d3ab6"
     },
     {
-      "byte_length": 16221,
+      "byte_length": 16483,
       "class": "issue",
       "has_oversize_records": false,
-      "path": "set/shard/558091949d81336ad528bc3a6bdc4f6f12e86bd7076ec46371626e9fe007dbce.jsonl",
+      "path": "set/shard/fb2d5298c199ff1c796bc97ec408722ab62827bf812f690b6f8d09bc2793ae53.jsonl",
       "prefix": "needle-6e",
       "record_count": 8,
-      "sha256": "558091949d81336ad528bc3a6bdc4f6f12e86bd7076ec46371626e9fe007dbce"
+      "sha256": "fb2d5298c199ff1c796bc97ec408722ab62827bf812f690b6f8d09bc2793ae53"
     },
     {
       "byte_length": 23124,
@@ -7749,11 +7749,11 @@
       "sha256": "5c9d6347436230b3b88833fe3812ec5d96ac02c2c5f6cb32f1c4d244598908c8"
     }
   ],
-  "snapshot_sequence": 42886,
+  "snapshot_sequence": 42888,
   "store_uuid": "8bc2f8fe-6018-36a1-5555-6b38232a1155",
   "tail": {
-    "byte_length": 30987,
-    "event_count": 75,
+    "byte_length": 31650,
+    "event_count": 77,
     "has_oversize_records": false,
     "origin_range": {
       "first": [
@@ -7762,15 +7762,15 @@
       ],
       "last": [
         "8bc2f8fe-6018-36a1-5555-6b38232a1155",
-        42886
+        42888
       ]
     },
-    "path": "set/seg/699b2bf64f82cc37c04bbd70df24d41857d74e5c70aeac3e1745ad0df28a27e6.jsonl",
+    "path": "set/seg/c5a67a59acb3192ccb6ab76d6a0ec8eaf5cf919872433bd92c20f16bf2aee217.jsonl",
     "sequence_range": [
       42812,
-      42886
+      42888
     ],
-    "sha256": "699b2bf64f82cc37c04bbd70df24d41857d74e5c70aeac3e1745ad0df28a27e6"
+    "sha256": "c5a67a59acb3192ccb6ab76d6a0ec8eaf5cf919872433bd92c20f16bf2aee217"
   },
-  "total_record_count": 47543
+  "total_record_count": 47545
 }
